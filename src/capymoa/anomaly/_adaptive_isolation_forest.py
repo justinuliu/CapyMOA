@@ -3,7 +3,10 @@ from __future__ import annotations
 import math
 import random
 import typing
+from collections.abc import Sequence
 from itertools import count
+
+import numpy as np
 
 from capymoa.base import AnomalyDetector
 from capymoa.core import Instance, LabelIndex
@@ -108,21 +111,37 @@ def make_isolation_tree(
     height,
     rng: random.Random,
     attributes,
+    feature_weights: Sequence[float] | None = None,
     up=None,
     side=AIFBranch.ROOT,
 ):
-    _attributes = attributes.copy()
+    """Recursively build an isolation tree.
+
+    :param feature_weights: Sampling weight of each feature, indexed by feature
+        index. If ``None``, split features are sampled uniformly. Features with
+        a weight of zero are never used for splitting.
+    """
+    if feature_weights is None:
+        _attributes = list(attributes)
+        _weights = None
+    else:
+        _attributes = [a for a in attributes if feature_weights[a] > 0]
+        _weights = [feature_weights[a] for a in _attributes]
 
     if height == 0 or len(X) == 1:
         return AIFLeaf(X, up=up, side=side)
 
     while len(_attributes) > 0:
-        on = rng.choices(population=_attributes)[0]
+        i = rng.choices(range(len(_attributes)), weights=_weights)[0]
+        on = _attributes[i]
         a = float(min([inst.x[on] for inst in X]))
         b = float(max([inst.x[on] for inst in X]))
         if a != b:
             break
-        _attributes.remove(on)
+        # The feature is constant on X, so it cannot split; drop it and resample.
+        del _attributes[i]
+        if _weights is not None:
+            del _weights[i]
     else:
         return AIFLeaf(X, up=up, side=side)
 
@@ -134,6 +153,7 @@ def make_isolation_tree(
         height=height - 1,
         rng=rng,
         attributes=attributes,
+        feature_weights=feature_weights,
         up=up,
         side=AIFBranch.LEFT,
     )
@@ -144,6 +164,7 @@ def make_isolation_tree(
         height=height - 1,
         rng=rng,
         attributes=attributes,
+        feature_weights=feature_weights,
         up=up,
         side=AIFBranch.RIGHT,
     )
@@ -169,6 +190,7 @@ class IsolationTree:
         height_limit: int,
         tree_id: int,
         rng: random.Random,
+        feature_weights: Sequence[float] | None = None,
     ):
         self.id = tree_id
         self.features = features
@@ -178,6 +200,7 @@ class IsolationTree:
             height=height_limit,
             rng=rng,
             attributes=features,
+            feature_weights=feature_weights,
             up=None,
             side=AIFBranch.ROOT,
         )
@@ -283,6 +306,50 @@ class AdaptiveIsolationForest(AnomalyDetector):
         self.id_counter = count(start=0)
         self.m_trees = m_trees
         self.weights = weights
+        self._feature_weights: list[float] | None = None
+
+    def set_feature_weights(
+        self, feature_weights: Sequence[float] | np.ndarray | None
+    ) -> None:
+        """Set the weights used to sample split features when building new trees.
+
+        The weights only affect trees built after this call, i.e., the initial
+        trees and the candidate trees generated at the end of each window.
+        Existing trees are left unchanged.
+
+        >>> from capymoa.anomaly.datasets import TinyBlobs
+        >>> from capymoa.anomaly import AdaptiveIsolationForest
+        >>> schema = TinyBlobs().get_schema()
+        >>> learner = AdaptiveIsolationForest(schema)
+        >>> learner.set_feature_weights([0.7, 0.1, 0.1, 0.1])  # Prefer feature 0
+        >>> learner.set_feature_weights(None)  # Back to uniform sampling
+
+        :param feature_weights: One non-negative weight per feature (excluding the
+            target). A feature is sampled with probability proportional to its
+            weight, so weights need not sum to one, and a feature with a weight of
+            zero is never used for splitting. If ``None``, features are sampled
+            uniformly.
+        :raises ValueError: If the weights are not a one-dimensional sequence with
+            one finite, non-negative value per feature, or if they are all zero.
+        """
+        if feature_weights is None:
+            self._feature_weights = None
+            return
+
+        weights = np.asarray(feature_weights, dtype=float)
+        n_features = self.schema.get_num_attributes()
+        if weights.ndim != 1 or weights.shape[0] != n_features:
+            raise ValueError(
+                f"Expected {n_features} feature weights, got shape {weights.shape}."
+            )
+        if not np.all(np.isfinite(weights)):
+            raise ValueError("Feature weights must be finite.")
+        if np.any(weights < 0):
+            raise ValueError("Feature weights must be non-negative.")
+        if not np.any(weights > 0):
+            raise ValueError("At least one feature weight must be positive.")
+
+        self._feature_weights = weights.tolist()
 
     def _compute_tree_scores(self, trees: list[IsolationTree]) -> list[float]:
         """Compute quality scores for trees based on size and max mass."""
@@ -333,6 +400,7 @@ class AdaptiveIsolationForest(AnomalyDetector):
                         self.height_limit,
                         next(self.id_counter),
                         self.rng,
+                        self._feature_weights,
                     )
                     self._trees.append(t)
             else:
@@ -344,6 +412,7 @@ class AdaptiveIsolationForest(AnomalyDetector):
                         self.height_limit,
                         next(self.id_counter),
                         self.rng,
+                        self._feature_weights,
                     )
                     for _ in range(self.m_trees)
                 ]

@@ -1,6 +1,7 @@
 from collections.abc import Callable
 from functools import partial
 
+import numpy as np
 import pytest
 
 from capymoa.anomaly import (
@@ -174,3 +175,75 @@ def test_anomaly_detectors(
     if isinstance(learner, MOAClassifier) and cli_string is not None:
         cli_str = cli_str_classifier(learner).strip("()")
         assert cli_str == cli_string, "CLI does not match expected value"
+
+
+def _train_aif(feature_weights=..., **kwargs) -> AdaptiveIsolationForest:
+    stream = TinyBlobs()
+    learner = AdaptiveIsolationForest(
+        schema=stream.get_schema(), window_size=64, n_trees=20, seed=42, **kwargs
+    )
+    if feature_weights is not ...:
+        learner.set_feature_weights(feature_weights)
+    for instance in stream:
+        learner.train(instance)
+    return learner
+
+
+def _branch_features(node) -> list[int]:
+    if not hasattr(node, "feature"):
+        return []
+    return [node.feature] + [f for c in node.children for f in _branch_features(c)]
+
+
+@pytest.mark.parametrize(
+    "feature_weights, allowed",
+    [
+        ([1.0, 0.0, 0.0, 0.0], {0}),
+        (np.array([0.0, 0.3, 0.7, 0.0]), {1, 2}),
+    ],
+)
+def test_aif_feature_weights_exclude_zero_weight_features(feature_weights, allowed):
+    learner = _train_aif(feature_weights)
+    used = {f for t in learner._trees for f in _branch_features(t._root)}
+    assert used, "Expected trees with at least one split"
+    assert used <= allowed
+
+
+def test_aif_feature_weights_bias_root_splits():
+    learner = _train_aif([3.0, 1.0, 0.0, 0.0])
+    roots = [t._root.feature for t in learner._trees]
+    assert roots.count(0) > roots.count(1) > 0
+
+
+def test_aif_feature_weights_none_is_uniform():
+    stream = TinyBlobs()
+    default = _train_aif()
+    reset = AdaptiveIsolationForest(
+        schema=stream.get_schema(), window_size=64, n_trees=20, seed=42
+    )
+    reset.set_feature_weights([1.0, 0.0, 0.0, 0.0])
+    reset.set_feature_weights(None)
+    for instance in stream:
+        reset.train(instance)
+
+    for instance in TinyBlobs():
+        assert reset.score_instance(instance) == default.score_instance(instance)
+
+
+@pytest.mark.parametrize(
+    "feature_weights",
+    [
+        [1.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0, 1.0, 1.0],
+        [[1.0, 1.0, 1.0, 1.0]],
+        [1.0, -1.0, 1.0, 1.0],
+        [1.0, float("nan"), 1.0, 1.0],
+        [1.0, float("inf"), 1.0, 1.0],
+        [0.0, 0.0, 0.0, 0.0],
+    ],
+    ids=["too-few", "too-many", "2d", "negative", "nan", "inf", "all-zero"],
+)
+def test_aif_feature_weights_invalid(feature_weights):
+    learner = AdaptiveIsolationForest(schema=TinyBlobs().get_schema())
+    with pytest.raises(ValueError):
+        learner.set_feature_weights(feature_weights)
