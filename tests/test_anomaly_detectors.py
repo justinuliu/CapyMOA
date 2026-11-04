@@ -15,10 +15,12 @@ from capymoa.anomaly import (
     StreamingIsolationForest,
     StreamRHF,
 )
+from capymoa.anomaly._robust_random_cut_forest import RCBranch, RCTree
 from capymoa.anomaly.datasets import TinyBlobs
 from capymoa.base import AnomalyDetector, MOAClassifier
 from capymoa.core.moa._cli import cli_str_classifier
 from capymoa.evaluation import AnomalyDetectionEvaluator
+from capymoa.stream import NumpyStream
 from capymoa.stream._stream import Schema
 
 
@@ -243,7 +245,126 @@ def test_aif_feature_weights_none_is_uniform():
     ],
     ids=["too-few", "too-many", "2d", "negative", "nan", "inf", "all-zero"],
 )
-def test_aif_feature_weights_invalid(feature_weights):
-    learner = AdaptiveIsolationForest(schema=TinyBlobs().get_schema())
+@pytest.mark.parametrize(
+    "detector", [AdaptiveIsolationForest, RobustRandomCutForest], ids=["AIF", "RRCF"]
+)
+def test_feature_weights_invalid(detector, feature_weights):
+    learner = detector(schema=TinyBlobs().get_schema())
     with pytest.raises(ValueError):
         learner.set_feature_weights(feature_weights)
+
+
+def _train_rrcf(
+    feature_weights=..., stream=None, proportional_to="weight_span"
+) -> RobustRandomCutForest:
+    stream = stream or TinyBlobs()
+    learner = RobustRandomCutForest(
+        schema=stream.get_schema(), tree_size=50, n_trees=10, random_state=42
+    )
+    if feature_weights is not ...:
+        learner.set_feature_weights(feature_weights, proportional_to=proportional_to)
+    # Scoring also inserts points, so it is part of what the weights affect.
+    for instance in stream:
+        learner.score_instance(instance)
+        learner.train(instance)
+    return learner
+
+
+def _rc_branches(node):
+    if isinstance(node, RCBranch):
+        yield node
+        yield from _rc_branches(node.left)
+        yield from _rc_branches(node.right)
+
+
+def _assert_rc_tree_consistent(tree: RCTree):
+    """Every stored instance must be routed to the leaf that holds it."""
+    for instance, leaf in tree.leaves.items():
+        assert tree.query(instance.x) is leaf
+
+
+_PROPORTIONAL_TO = pytest.mark.parametrize("proportional_to", ["weight_span", "weight"])
+
+
+@_PROPORTIONAL_TO
+@pytest.mark.parametrize(
+    "feature_weights, allowed",
+    [
+        ([1.0, 0.0, 0.0, 0.0], {0}),
+        (np.array([0.0, 0.3, 0.7, 0.0]), {1, 2}),
+    ],
+)
+def test_rrcf_feature_weights_exclude_zero_weight_features(
+    feature_weights, allowed, proportional_to
+):
+    learner = _train_rrcf(feature_weights, proportional_to=proportional_to)
+    used = set()
+    for tree in learner._trees:
+        _assert_rc_tree_consistent(tree)
+        used |= {b.feature for b in _rc_branches(tree.root)}
+    assert used, "Expected trees with at least one cut"
+    assert used <= allowed
+
+
+@_PROPORTIONAL_TO
+def test_rrcf_feature_weights_bias_cuts(proportional_to):
+    learner = _train_rrcf([3.0, 1.0, 0.0, 0.0], proportional_to=proportional_to)
+    cuts = [b.feature for t in learner._trees for b in _rc_branches(t.root)]
+    assert cuts.count(0) > cuts.count(1) > 0
+
+
+@pytest.mark.parametrize(
+    "proportional_to, low, high",
+    [("weight_span", 0.0, 0.15), ("weight", 0.35, 0.65)],
+)
+def test_rrcf_feature_weights_proportional_to(proportional_to, low, high):
+    # Equal weights, but feature 0 has a span about 1000 times that of feature 1.
+    rng = np.random.default_rng(0)
+    X = np.column_stack([rng.normal(scale=1000, size=300), rng.normal(size=300)])
+    stream = NumpyStream(X, rng.integers(0, 2, 300))
+
+    learner = _train_rrcf([1.0, 1.0], stream=stream, proportional_to=proportional_to)
+    cuts = []
+    for tree in learner._trees:
+        _assert_rc_tree_consistent(tree)
+        cuts += [b.feature for b in _rc_branches(tree.root)]
+    assert low < cuts.count(1) / len(cuts) < high
+
+
+def test_rrcf_feature_weights_invalid_proportional_to():
+    learner = RobustRandomCutForest(schema=TinyBlobs().get_schema())
+    with pytest.raises(ValueError):
+        learner.set_feature_weights([1.0, 1.0, 1.0, 1.0], proportional_to="span")
+
+
+@_PROPORTIONAL_TO
+def test_rrcf_feature_weights_merge_points_equal_on_weighted_features(proportional_to):
+    # Feature 0 has 5 distinct values; features 1 and 2 are noise with zero weight.
+    rng = np.random.default_rng(0)
+    X = np.column_stack([rng.integers(0, 5, 300), rng.normal(size=(300, 2))])
+    stream = NumpyStream(X.astype(float), rng.integers(0, 2, 300))
+
+    learner = _train_rrcf(
+        [1.0, 0.0, 0.0], stream=stream, proportional_to=proportional_to
+    )
+    for tree in learner._trees:
+        _assert_rc_tree_consistent(tree)
+        assert len(set(map(id, tree.leaves.values()))) <= 5
+        assert {b.feature for b in _rc_branches(tree.root)} <= {0}
+
+
+def test_rrcf_feature_weights_none_is_standard():
+    default = _train_rrcf()
+    stream = TinyBlobs()
+    reset = RobustRandomCutForest(
+        schema=stream.get_schema(), tree_size=50, n_trees=10, random_state=42
+    )
+    reset.set_feature_weights([1.0, 0.0, 0.0, 0.0])
+    # proportional_to is ignored without weights.
+    reset.set_feature_weights(None, proportional_to="weight")
+    for instance in stream:
+        reset.score_instance(instance)
+        reset.train(instance)
+
+    for instance in TinyBlobs():
+        assert reset.score_instance(instance) == default.score_instance(instance)

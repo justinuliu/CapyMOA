@@ -1,5 +1,7 @@
 import random
 from collections import OrderedDict
+from collections.abc import Sequence
+from typing import Literal
 
 import numpy as np
 
@@ -57,8 +59,29 @@ class RCBranch:
 
 class RCTree:
     def __init__(
-        self, X, tree_size: int, num_attributes: int, random_state=None, precision=9
+        self,
+        X,
+        tree_size: int,
+        num_attributes: int,
+        random_state=None,
+        precision=9,
+        feature_weights: np.ndarray | None = None,
+        proportional_to: Literal["weight_span", "weight"] = "weight_span",
     ):
+        """Construct a random cut tree.
+
+        :param feature_weights: Weight of each feature when choosing a cut
+            dimension. If ``None``, a dimension is chosen with probability
+            proportional to its span, the difference between the largest and
+            smallest values of the points in it. A feature with a weight of zero is
+            never cut.
+        :param proportional_to: What the probability of choosing a dimension is
+            proportional to when ``feature_weights`` is set: its weight times its
+            span (``"weight_span"``), or its weight alone (``"weight"``). A
+            dimension with a span of zero is never chosen.
+        """
+        self.feature_weights = feature_weights
+        self.proportional_to = proportional_to
         if isinstance(random_state, int):
             self.rng = random.Random(random_state)
         elif isinstance(random_state, random.Random):
@@ -91,9 +114,9 @@ class RCTree:
 
         min_values, max_values = self._get_min_max(X)
 
-        weights = max_values - min_values
+        weights = self._dimension_weights(max_values - min_values)
         if weights.sum() == 0:
-            # all points are identical; build leaf
+            # all points are identical on the weighted features; build leaf
             leaf = RCLeaf(instance=X[0], side=side, depth=depth, up=parent, mass=len(X))
             for inst in X:
                 self.leaves[inst] = leaf
@@ -381,11 +404,17 @@ class RCTree:
     def find_duplicate(self, instance, tolerance=None):
         point = instance.x
         nearest = self.query(point)
+        nearest_x = nearest.x
+        if self.feature_weights is not None:
+            # Points that differ only in features with a weight of zero cannot be
+            # separated by a cut, so they are duplicates.
+            used = self.feature_weights > 0
+            point, nearest_x = point[used], nearest_x[used]
         if tolerance is None:
-            if (nearest.x == point).all():
+            if (nearest_x == point).all():
                 return nearest
         else:
-            if np.isclose(nearest.x, point, rtol=tolerance).all():
+            if np.isclose(nearest_x, point, rtol=tolerance).all():
                 return nearest
         return None
 
@@ -480,8 +509,10 @@ class RCTree:
         bbox_hat[0, :] = np.minimum(bbox[0, :], point)
         bbox_hat[-1, :] = np.maximum(bbox[-1, :], point)
         b_span = bbox_hat[-1, :] - bbox_hat[0, :]
-        b_range = b_span.sum()
-        r = self.rng.uniform(0, b_range)
+        if self.feature_weights is not None:
+            return self._weighted_cut(bbox_hat[0, :], b_span)
+        total_span = b_span.sum()
+        r = self.rng.uniform(0, total_span)
         span_sum = np.cumsum(b_span)
         cut_dimension = np.inf
         for j in range(len(span_sum)):
@@ -493,6 +524,35 @@ class RCTree:
         cut_dimension = int(cut_dimension)
         cut = bbox_hat[0, cut_dimension] + span_sum[cut_dimension] - r
         return cut_dimension, cut
+
+    def _dimension_weights(self, span):
+        """Return the unnormalised probability of cutting each dimension of a box."""
+        if self.feature_weights is None:
+            return span
+        if self.proportional_to == "weight":
+            # A dimension with a span of zero has nowhere to cut.
+            return np.where(span > 0, self.feature_weights, 0.0)
+        return span * self.feature_weights
+
+    def _weighted_cut(self, lower, span):
+        """Choose a cut with dimension probability given by :meth:`_dimension_weights`.
+
+        With ``proportional_to="weight_span"``, this is the cut of
+        :meth:`_insert_point_cut` on features scaled by their weights, mapped back
+        to the original feature values. With ``"weight"``, the cut is uniform
+        within the span of the chosen dimension.
+        """
+        assert self.feature_weights is not None
+        weight_sum = np.cumsum(self._dimension_weights(span))
+        r = self.rng.uniform(0, weight_sum[-1])
+        # side="right" finds the first dimension whose cumulative weight exceeds r,
+        # so a dimension with a weight of zero is never chosen.
+        cut_dimension = int(np.searchsorted(weight_sum, r, side="right"))
+        low = lower[cut_dimension]
+        if self.proportional_to == "weight":
+            return cut_dimension, self.rng.uniform(low, low + span[cut_dimension])
+        offset = (weight_sum[cut_dimension] - r) / self.feature_weights[cut_dimension]
+        return cut_dimension, low + offset
 
 
 class RobustRandomCutForest(AnomalyDetector):
@@ -547,6 +607,79 @@ class RobustRandomCutForest(AnomalyDetector):
             )
             for _ in range(n_trees)
         ]
+
+    def set_feature_weights(
+        self,
+        feature_weights: Sequence[float] | np.ndarray | None,
+        proportional_to: Literal["weight_span", "weight"] = "weight_span",
+    ) -> None:
+        """Set the weights used to choose the dimension of new cuts.
+
+        RRCF chooses the dimension of a cut with probability proportional to the
+        span of the points in that dimension, the difference between their largest
+        and smallest values. With feature weights, the probability depends on
+        ``proportional_to``:
+
+        * ``"weight_span"``: proportional to the weight times the span. This is
+          the same as scaling each feature by its weight, so the trees keep the
+          properties of RRCF.
+        * ``"weight"``: proportional to the weight alone, among the dimensions
+          with a nonzero span. The span of a feature then has no effect on how
+          often it is cut. This is not equivalent to scaling the features, so the
+          trees no longer have the distribution of RRCF trees once points are
+          inserted and forgotten.
+
+        In both cases, a feature with a weight of zero is never cut, so a new point
+        that differs from an existing point only in such features is treated as a
+        duplicate of it. The two stay in the same leaf even if the weights change
+        later.
+
+        The weights apply to cuts made after this call. These are made when
+        training and when scoring, since scoring inserts the instance into each
+        tree temporarily. Existing cuts are left unchanged.
+
+        >>> from capymoa.anomaly.datasets import TinyBlobs
+        >>> from capymoa.anomaly import RobustRandomCutForest
+        >>> schema = TinyBlobs().get_schema()
+        >>> learner = RobustRandomCutForest(schema)
+        >>> learner.set_feature_weights([0.7, 0.1, 0.1, 0.1])  # Prefer feature 0
+        >>> learner.set_feature_weights([0.7, 0.1, 0.1, 0.1], proportional_to="weight")
+        >>> learner.set_feature_weights(None)  # Back to standard RRCF
+
+        :param feature_weights: One non-negative weight per feature (excluding the
+            target). Weights need not sum to one. If ``None``, cut dimensions are
+            chosen as in standard RRCF.
+        :param proportional_to: What the probability of choosing a cut dimension
+            is proportional to: ``"weight_span"`` or ``"weight"``. Ignored if
+            ``feature_weights`` is ``None``.
+        :raises ValueError: If the weights are not a one-dimensional sequence with
+            one finite, non-negative value per feature, if they are all zero, or if
+            ``proportional_to`` is not ``"weight_span"`` or ``"weight"``.
+        """
+        if proportional_to not in ("weight_span", "weight"):
+            raise ValueError(
+                "proportional_to must be 'weight_span' or 'weight', "
+                f"got {proportional_to!r}."
+            )
+        if feature_weights is None:
+            weights = None
+        else:
+            weights = np.asarray(feature_weights, dtype=float)
+            n_features = self.schema.get_num_attributes()
+            if weights.ndim != 1 or weights.shape[0] != n_features:
+                raise ValueError(
+                    f"Expected {n_features} feature weights, got shape {weights.shape}."
+                )
+            if not np.all(np.isfinite(weights)):
+                raise ValueError("Feature weights must be finite.")
+            if np.any(weights < 0):
+                raise ValueError("Feature weights must be non-negative.")
+            if not np.any(weights > 0):
+                raise ValueError("At least one feature weight must be positive.")
+
+        for tree in self._trees:
+            tree.feature_weights = weights
+            tree.proportional_to = proportional_to
 
     def train(self, instance: Instance):
         for tree in self._trees:
