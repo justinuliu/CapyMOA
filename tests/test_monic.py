@@ -1,4 +1,3 @@
-import dataclasses
 from typing import TypedDict, Unpack
 
 import numpy as np
@@ -13,7 +12,6 @@ from capymoa.evaluation.monic import (
     PassforwardRatios,
     TransitionReport,
     TransitionType,
-    _check_invariants,
     build_overlap_matrix,
     overlap,
 )
@@ -1068,134 +1066,3 @@ def test_garbage_cluster_wins_matches_unless_dissolved():
     )
     # The dissolved instances are still alive, so they keep their weights.
     assert target.without_clusters([9]).weights == target.weights
-
-
-# The runtime invariant checks of debug mode.
-
-
-def _report_for_invariants():
-    """A report with a survival, a split, two disappearances and an emergence.
-    Instance 10 of cluster 2 is alive at t_j but unassigned, and cluster 3 has
-    aged out."""
-    monic = MONIC(tau=0.6, debug=True)
-    source = _unit_clustering(0, {0: {1, 2}, 1: {3, 4, 5, 6}, 2: {10, 11}, 3: {30}})
-    target = Clustering(
-        1,
-        {5: {1, 2}, 6: {3, 4}, 7: {5, 6}, 8: {20}},
-        dict.fromkeys([1, 2, 3, 4, 5, 6, 10, 20], 1.0),
-    )
-    monic.update(source)
-    return source, target, monic.update(target)
-
-
-def test_debug_mode_accepts_valid_reports():
-    source, target, report = _report_for_invariants()
-
-    assert [t.kind for t in report.external] == [
-        SURVIVED,
-        SPLIT,
-        DISAPPEARED,
-        DISAPPEARED,
-        EMERGED,
-    ]
-    assert report.overlap.sum(axis=1).tolist() == [1.0, 1.0, 0.0, 0.0]
-    _check_invariants(source, target, report)
-
-
-def test_debug_mode_runs_over_a_history():
-    monic = MONIC(tau=0.6, debug=True)
-
-    for timepoint, clusters in enumerate(FIVE_TIMEPOINTS):
-        monic.update(_unit_clustering(timepoint, clusters))
-
-
-def _corrupt_row_sum_above_one(report):
-    overlap = report.overlap.copy()
-    overlap[0, 1] = 0.5
-    return dataclasses.replace(report, overlap=overlap)
-
-
-def _corrupt_row_sum_below_one(report):
-    overlap = report.overlap.copy()
-    overlap[1, 2] = 0.25
-    return dataclasses.replace(report, overlap=overlap)
-
-
-def _corrupt_row_sum_with_unassigned_instance(report):
-    overlap = report.overlap.copy()
-    overlap[2, 0] = 1.5
-    return dataclasses.replace(report, overlap=overlap)
-
-
-def _corrupt_row_sum_of_aged_out_cluster(report):
-    overlap = report.overlap.copy()
-    overlap[3, 0] = 0.5
-    return dataclasses.replace(report, overlap=overlap)
-
-
-def _corrupt_unlabelled_cluster(report):
-    return dataclasses.replace(report, external=report.external[1:])
-
-
-def _corrupt_cluster_labelled_twice(report):
-    return dataclasses.replace(report, external=(report.external[0], *report.external))
-
-
-def _corrupt_counts(report):
-    # Cluster 2 is still labelled once, but as emerged, which is not one of
-    # the four outcomes of a cluster of the earlier clustering.
-    relabelled = ExternalTransition(EMERGED, 2, ())
-    return dataclasses.replace(
-        report, external=(*report.external[:2], relabelled, *report.external[3:])
-    )
-
-
-def _corrupt_lifetime_order(report):
-    return dataclasses.replace(
-        report, lifetimes={**report.lifetimes, 5: Lifetime(3, 2, 2)}
-    )
-
-
-def _corrupt_missing_lifetime(report):
-    lifetimes = dict(report.lifetimes)
-    del lifetimes[8]
-    return dataclasses.replace(report, lifetimes=lifetimes)
-
-
-@pytest.mark.parametrize(
-    ("corrupt", "message"),
-    [
-        (_corrupt_row_sum_above_one, "overlaps of cluster 0 sum to 1.5, expected 1"),
-        (_corrupt_row_sum_below_one, "overlaps of cluster 1 sum to 0.75, expected 1"),
-        (
-            _corrupt_row_sum_with_unassigned_instance,
-            "overlaps of cluster 2 sum to 1.5, expected at most 1",
-        ),
-        (
-            _corrupt_row_sum_of_aged_out_cluster,
-            "overlaps of cluster 3 sum to 0.5, expected 0",
-        ),
-        (_corrupt_unlabelled_cluster, "expected one each for"),
-        (_corrupt_cluster_labelled_twice, "expected one each for"),
-        (_corrupt_counts, "3 clusters survived, .* out of 4"),
-        (_corrupt_lifetime_order, "expected 1 <= strict <= internal <= absorption"),
-        (_corrupt_missing_lifetime, "lifetimes are for clusters"),
-    ],
-)
-def test_debug_mode_rejects_corrupt_reports(corrupt, message: str):
-    source, target, report = _report_for_invariants()
-
-    with pytest.raises(AssertionError, match=message):
-        _check_invariants(source, target, corrupt(report))
-
-
-def test_debug_mode_row_sum_may_be_below_one_with_unassigned_instances():
-    # Instance 4 is alive at t_j but in no cluster, so the row sums to 0.75.
-    monic = MONIC(debug=True)
-    monic.update(_unit_clustering(0, {0: {1, 2, 3, 4}}))
-
-    report = monic.update(
-        Clustering(1, {5: {1, 2, 3}}, dict.fromkeys([1, 2, 3, 4], 1.0))
-    )
-
-    assert report.overlap.tolist() == [[0.75]]

@@ -240,15 +240,13 @@ class WindowedLeader(Clusterer, MonitorableClusterer):
 # The clusterer is trained on the stream. Every `CHECK_INTERVAL` instances is a
 # *timepoint*, at which `MONIC` is given the clusterer's clustering. It compares it
 # with the clustering of the previous timepoint and returns a `TransitionReport`.
-# `debug=True` checks the invariants of MONIC at every timepoint and raises an
-# `AssertionError` if one is violated.
 
 # %%
 from capymoa.evaluation.monic import MONIC
 
 stream = drifting_stream()
 clusterer = WindowedLeader(stream.get_schema())
-monic = MONIC(tau=0.5, tau_split=0.1, debug=True)
+monic = MONIC(tau=0.5, tau_split=0.1)
 
 clusterings = []
 reports = []
@@ -389,7 +387,7 @@ EXTERNAL = [
 
 def count_transitions(tau: float, tau_split: float) -> dict[str, float]:
     """Count the external transitions between timepoints for the given thresholds."""
-    monic = MONIC(tau=tau, tau_split=tau_split, debug=True)
+    monic = MONIC(tau=tau, tau_split=tau_split)
     counts = dict.fromkeys(EXTERNAL, 0)
     for clustering in clusterings:
         report = monic.update(clustering)

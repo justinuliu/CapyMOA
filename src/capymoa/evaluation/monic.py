@@ -445,10 +445,6 @@ class TransitionReport:
     """The lifetime of every cluster of the later clustering, by cluster id."""
     ratios: PassforwardRatios
     """The survival and absorption ratios of the earlier clustering."""
-    overlap_weighting: str = "target"
-    """Overlap weights every instance by its weight at the later timepoint."""
-    statistic_weighting: str = "own"
-    """Internal transitions weight every cluster by its own timepoint."""
 
 
 class MONIC:
@@ -470,13 +466,6 @@ class MONIC:
     PassforwardRatios(survival=0.5, absorption=0.0)
     """
 
-    overlap_weighting = "target"
-    """Overlap weights every instance by its weight at the later timepoint, as in
-    Definition 3."""
-    statistic_weighting = "own"
-    """Internal transitions weight every cluster by its own timepoint, as in
-    Table 2."""
-
     def __init__(
         self,
         tau: float = 0.5,
@@ -485,7 +474,6 @@ class MONIC:
         delta: float = 0.1,
         tau_mean: float = 0.5,
         tau_skew: float = 0.5,
-        debug: bool = False,
     ) -> None:
         """Construct a monitor.
 
@@ -507,12 +495,6 @@ class MONIC:
             this fraction of its spread.
         :param tau_skew: A survived cluster shifts if its skewness changes by
             more than this in any feature.
-        :param debug: Check every report against the invariants of MONIC and
-            raise an ``AssertionError`` if one is violated: the rows of the
-            overlap matrix sum to 1 where they should and never to more, every
-            cluster of the earlier clustering has exactly one external
-            transition, the survived, absorbed, split and disappeared clusters
-            add up to that clustering, and the lifetimes are ordered.
         :raises ValueError: Unless ``0 < tau_split < tau <= 1`` and the other
             thresholds are non-negative.
         """
@@ -529,7 +511,6 @@ class MONIC:
             )
         if min(epsilon, delta, tau_mean, tau_skew) < 0.0:
             raise ValueError("Thresholds must be non-negative.")
-        self.debug = debug
         self.tau = tau
         self.tau_split = tau_split
         self.epsilon = epsilon
@@ -664,7 +645,7 @@ class MONIC:
 
         self._clustering = clustering
         self._lifetimes = lifetimes
-        report = TransitionReport(
+        return TransitionReport(
             source_timepoint=None if previous is None else previous.timepoint,
             target_timepoint=clustering.timepoint,
             overlap=overlap,
@@ -673,9 +654,6 @@ class MONIC:
             lifetimes=dict(lifetimes),
             ratios=ratios,
         )
-        if self.debug:
-            _check_invariants(source, clustering, report)
-        return report
 
     def _internal_transition(
         self, source: Clustering, source_id: int, target: Clustering, target_id: int
@@ -705,79 +683,6 @@ class MONIC:
         if mean_shift > self.tau_mean * before.spread or skew_shift > self.tau_skew:
             kinds.add(TransitionType.SHIFTED)
         return InternalTransition(source_id, target_id, frozenset(kinds))
-
-
-def _check_invariants(
-    source: Clustering, target: Clustering, report: TransitionReport
-) -> None:
-    """Raise an ``AssertionError`` if a report violates an invariant of MONIC.
-
-    :param source: The earlier clustering of the report.
-    :param target: The later clustering of the report.
-    :param report: The report to check.
-    """
-
-    def require(holds: bool, problem: str) -> None:
-        if not holds:
-            raise AssertionError(f"Timepoint {report.target_timepoint}: {problem}.")
-
-    # Overlap matrix row sums.
-    tolerance = 1e-9
-    assigned = frozenset().union(*target.clusters.values())
-    for (cluster_id, instances), row_sum in zip(
-        source.clusters.items(), report.overlap.sum(axis=1).tolist()
-    ):
-        alive = {
-            instance for instance in instances if target.weights.get(instance, 0.0) > 0
-        }
-        if not alive:
-            expected, holds = "0", row_sum == 0.0
-        elif alive <= assigned:
-            expected, holds = "1", abs(row_sum - 1.0) <= tolerance
-        else:
-            expected, holds = "at most 1", row_sum <= 1.0 + tolerance
-        require(
-            holds,
-            f"the overlaps of cluster {cluster_id} sum to {row_sum}, expected {expected}",
-        )
-
-    # Every cluster of the earlier clustering has exactly one external label.
-    labelled = [t.source for t in report.external if t.source is not None]
-    require(
-        labelled == list(source.clusters),
-        f"external transitions are for clusters {labelled}, expected one each "
-        f"for {list(source.clusters)}",
-    )
-
-    # The four outcomes account for the whole of the earlier clustering.
-    kinds = Counter(t.kind for t in report.external)
-    n_accounted = sum(
-        kinds[kind]
-        for kind in (
-            TransitionType.SURVIVED,
-            TransitionType.ABSORBED,
-            TransitionType.SPLIT,
-            TransitionType.DISAPPEARED,
-        )
-    )
-    require(
-        n_accounted == len(source.clusters),
-        f"{n_accounted} clusters survived, were absorbed, were split or "
-        f"disappeared, out of {len(source.clusters)}",
-    )
-
-    # Lifetime ordering.
-    require(
-        report.lifetimes.keys() == target.clusters.keys(),
-        f"lifetimes are for clusters {list(report.lifetimes)}, expected "
-        f"{list(target.clusters)}",
-    )
-    for cluster_id, lifetime in report.lifetimes.items():
-        require(
-            1 <= lifetime.strict <= lifetime.internal <= lifetime.absorption,
-            f"cluster {cluster_id} has {lifetime}, expected 1 <= strict <= "
-            "internal <= absorption",
-        )
 
 
 class MonitorableClusterer(ABC):
