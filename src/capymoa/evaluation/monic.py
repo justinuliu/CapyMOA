@@ -195,66 +195,42 @@ def build_overlap_matrix(source: Clustering, target: Clustering) -> np.ndarray:
         ``source`` to the ``j``-th cluster of ``target``. A row is all zeros if
         every instance of its cluster has aged out.
     """
-    return _overlap_weights(source, target).forward
+    shared, source_weight, _ = _weights(source, target)
+    return _overlap_matrix(shared, source_weight)
 
 
-class _OverlapWeights(NamedTuple):
-    """Numerators and denominators of Definition 3 for every pair of clusters of
-    two clusterings, using the weights of the later one."""
+def _weights(
+    source: Clustering, target: Clustering
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The sums of Definition 3, all using the weights of ``target``.
 
-    intersections: np.ndarray
-    """Entry ``[i, j]`` is the weight of the instances that the ``i``-th cluster
-    of the earlier clustering shares with the ``j``-th cluster of the later one."""
-    source_totals: np.ndarray
-    """Entry ``i`` is the weight of the ``i``-th cluster of the earlier clustering."""
-    target_totals: np.ndarray
-    """Entry ``j`` is the weight of the ``j``-th cluster of the later clustering."""
-
-    @property
-    def forward(self) -> np.ndarray:
-        """The overlap matrix: entry ``[i, j]`` is the overlap of the ``i``-th
-        cluster of the earlier clustering to the ``j``-th cluster of the later one."""
-        return _divide_or_zero(self.intersections, self.source_totals[:, np.newaxis])
-
-    @property
-    def reverse(self) -> np.ndarray:
-        """Entry ``[i, j]`` is the overlap of the ``j``-th cluster of the later
-        clustering to the ``i``-th cluster of the earlier one."""
-        return _divide_or_zero(self.intersections, self.target_totals[np.newaxis, :])
-
-
-def _overlap_weights(source: Clustering, target: Clustering) -> _OverlapWeights:
-    """Numerators and denominators of Definition 3, using the weights of ``target``.
-
-    See :py:func:`build_overlap_matrix` for how they are computed.
+    :return: ``shared``, where ``shared[i, j]`` is the weight that the ``i``-th
+        cluster of ``source`` shares with the ``j``-th cluster of ``target``, then
+        the weight of each cluster of ``source`` and of each cluster of ``target``.
     """
     column_of: dict[int, int] = {}
-    target_totals = np.zeros(len(target.clusters))
+    target_weight = np.zeros(len(target.clusters))
     for column, instances in enumerate(target.clusters.values()):
         for instance in instances:
             column_of[instance] = column
-            target_totals[column] += target.weights[instance]
+            target_weight[column] += target.weights[instance]
 
-    intersections = np.zeros((len(source.clusters), len(target.clusters)))
-    source_totals = np.zeros(len(source.clusters))
+    shared = np.zeros((len(source.clusters), len(target.clusters)))
+    source_weight = np.zeros(len(source.clusters))
     for row, instances in enumerate(source.clusters.values()):
         for instance in instances:
             weight = target.weights.get(instance, 0.0)
-            source_totals[row] += weight
-            column = column_of.get(instance)
-            if column is not None:
-                intersections[row, column] += weight
-    return _OverlapWeights(intersections, source_totals, target_totals)
+            source_weight[row] += weight
+            if instance in column_of:
+                shared[row, column_of[instance]] += weight
+    return shared, source_weight, target_weight
 
 
-def _divide_or_zero(numerator: np.ndarray, denominator: np.ndarray) -> np.ndarray:
-    """Divide elementwise, giving 0 wherever the denominator is 0."""
-    return np.divide(
-        numerator,
-        denominator,
-        out=np.zeros_like(numerator),
-        where=denominator > 0.0,
-    )
+def _overlap_matrix(shared: np.ndarray, source_weight: np.ndarray) -> np.ndarray:
+    """Divide each row of ``shared`` by the weight of its cluster, giving 0 for a
+    cluster that has aged out."""
+    weight = source_weight[:, np.newaxis]
+    return np.divide(shared, weight, out=np.zeros_like(shared), where=weight > 0.0)
 
 
 class TransitionType(Enum):
@@ -514,9 +490,11 @@ class MONIC:
         """Construct a monitor.
 
         :param tau: The least overlap for one cluster to be the match of another
-            (Definition 4). A cluster with a match survives, or is absorbed if
-            another cluster has the same match. Definition 4 restricts ``tau``
-            to ``[0.5, 1]``; a smaller value is accepted with a warning.
+            (Definition 4). The match is the cluster it overlaps most; ties go to
+            the cluster that overlaps it most, then to the first. A cluster with
+            a match survives, or is absorbed if another cluster has the same
+            match. Definition 4 restricts ``tau`` to ``[0.5, 1]``; a smaller
+            value is accepted with a warning.
         :param tau_split: The least overlap for a cluster to take part in a
             split. A cluster without a match is split if the clusters it
             overlaps by at least ``tau_split`` together overlap it by at least
@@ -586,154 +564,131 @@ class MONIC:
                 f"timepoint {previous.timepoint}."
             )
         # The first clustering is compared with an empty one.
-        if previous is None:
-            source = Clustering(clustering.timepoint, {}, {})
-        else:
-            source = previous
+        source = previous or Clustering(clustering.timepoint, {}, {})
+        source_ids, target_ids = source.cluster_ids, clustering.cluster_ids
+        shared, source_weight, target_weight = _weights(source, clustering)
+        overlap = _overlap_matrix(shared, source_weight)
 
-        overlap_weights = _overlap_weights(source, clustering)
-        external = self._detect_external_transitions(
-            source, clustering, overlap_weights
+        # Table 1, by row and column of the overlap matrix. A cluster with a
+        # match is never split.
+        match_of: dict[int, int] = {}
+        split_of: dict[int, list[int]] = {}
+        for row in range(len(source_ids)):
+            candidates = np.flatnonzero(overlap[row] >= self.tau).tolist()
+            if candidates:
+                match_of[row] = max(
+                    candidates,
+                    key=lambda column: (
+                        overlap[row, column],
+                        shared[row, column] / target_weight[column],
+                        -column,
+                    ),
+                )
+                continue
+            candidates = np.flatnonzero(overlap[row] >= self.tau_split).tolist()
+            # Clusters are disjoint, so the overlap to their union is the sum of
+            # their shared weights over the weight of the cluster.
+            if (
+                candidates
+                and shared[row, candidates].sum() / source_weight[row] >= self.tau
+            ):
+                split_of[row] = candidates
+
+        # A cluster that is the match of one cluster is its survival, and one
+        # that is the match of several has absorbed them.
+        n_matched_by = Counter(match_of.values())
+        survived = {
+            row: column for row, column in match_of.items() if n_matched_by[column] == 1
+        }
+        external = []
+        for row, source_id in enumerate(source_ids):
+            if row in match_of:
+                absorbed = row not in survived
+                kind = TransitionType.ABSORBED if absorbed else TransitionType.SURVIVED
+                columns = [match_of[row]]
+            elif row in split_of:
+                kind, columns = TransitionType.SPLIT, split_of[row]
+            else:
+                kind, columns = TransitionType.DISAPPEARED, []
+            targets = tuple(target_ids[column] for column in columns)
+            external.append(ExternalTransition(kind, source_id, targets))
+        produced = {target for transition in external for target in transition.targets}
+        external.extend(
+            ExternalTransition(TransitionType.EMERGED, None, (target_id,))
+            for target_id in target_ids
+            if target_id not in produced
         )
-        internal = self._detect_internal_transitions(source, clustering, external)
-        self._lifetimes = self._advance_lifetimes(
-            self._lifetimes, source, clustering, overlap_weights, external, internal
+
+        internal = tuple(
+            self._internal_transition(
+                source, source_ids[row], clustering, target_ids[column]
+            )
+            for row, column in survived.items()
         )
+
+        # Definition 5, counted forward as described on Lifetime.
+        lifetimes = {target_id: Lifetime() for target_id in target_ids}
+        for (row, column), transition in zip(survived.items(), internal):
+            before = self._lifetimes[source_ids[row]]
+            unchanged = not transition.skipped and not transition.kinds
+            lifetimes[target_ids[column]] = Lifetime(
+                strict=before.strict + 1 if unchanged else 1,
+                internal=before.internal + 1,
+                absorption=before.absorption + 1,
+            )
+        absorbed_into: dict[int, list[int]] = {}
+        for row, column in match_of.items():
+            if row not in survived:
+                absorbed_into.setdefault(column, []).append(row)
+        for column, rows in absorbed_into.items():
+            dominant = max(
+                rows,
+                key=lambda row: (
+                    shared[row, column],
+                    self._lifetimes[source_ids[row]].absorption,
+                    -row,
+                ),
+            )
+            lifetimes[target_ids[column]] = Lifetime(
+                absorption=self._lifetimes[source_ids[dominant]].absorption + 1
+            )
+
+        # Definition 6.
+        n_clusters = len(source_ids)
+        n_absorbed = len(match_of) - len(survived)
+        ratios = (
+            PassforwardRatios(len(survived) / n_clusters, n_absorbed / n_clusters)
+            if n_clusters
+            else PassforwardRatios(0.0, 0.0)
+        )
+
         self._clustering = clustering
+        self._lifetimes = lifetimes
         report = TransitionReport(
             source_timepoint=None if previous is None else previous.timepoint,
             target_timepoint=clustering.timepoint,
-            overlap=overlap_weights.forward,
-            external=external,
+            overlap=overlap,
+            external=tuple(external),
             internal=internal,
-            lifetimes=dict(self._lifetimes),
-            ratios=self._passforward_ratios(external),
+            lifetimes=dict(lifetimes),
+            ratios=ratios,
         )
         if self.debug:
             _check_invariants(source, clustering, report)
         return report
 
-    def _detect_external_transitions(
-        self,
-        source: Clustering,
-        target: Clustering,
-        overlap_weights: _OverlapWeights,
-    ) -> tuple[ExternalTransition, ...]:
-        """Detect the external transitions from ``source`` to ``target`` (Table 1).
-
-        A cluster of ``source`` with a match in ``target`` survives, or is
-        absorbed if another cluster has the same match. The match is the cluster
-        with the largest overlap, provided that overlap is at least
-        :py:attr:`tau`. Ties are broken by the larger reverse overlap, then by
-        the order of the clusters in ``target``. A cluster without a match is
-        split if the clusters it overlaps by at least :py:attr:`tau_split`
-        together overlap it by at least :py:attr:`tau`; otherwise it disappears.
-
-        :param source: The clustering at the earlier timepoint ``t_i``.
-        :param target: The clustering at the later timepoint ``t_j``.
-        :param overlap_weights: The overlap weights of ``source`` to ``target``.
-        :return: One transition for each cluster of ``source``, in order,
-            followed by one for each emerged cluster of ``target``, in order.
-        """
-        forward = overlap_weights.forward
-        reverse = overlap_weights.reverse
-
-        # Pass 1: find the match of each cluster of ``source``, or failing that
-        # the clusters it is split into. A cluster with a match is never split.
-        match_of: dict[int, int] = {}
-        split_of: dict[int, list[int]] = {}
-        for row in range(len(source.clusters)):
-            candidates = np.flatnonzero(forward[row] >= self.tau).tolist()
-            if candidates:
-                match_of[row] = max(
-                    candidates,
-                    key=lambda column: (
-                        forward[row, column],
-                        reverse[row, column],
-                        -column,
-                    ),
-                )
-                continue
-            candidates = np.flatnonzero(forward[row] >= self.tau_split).tolist()
-            # Clusters are disjoint, so the overlap to their union is the sum of
-            # their intersection weights over the weight of the cluster.
-            union_weight = overlap_weights.intersections[row, candidates].sum()
-            total_weight = overlap_weights.source_totals[row]
-            if candidates and union_weight / total_weight >= self.tau:
-                split_of[row] = candidates
-
-        # Pass 2: a cluster of ``target`` matched by one cluster is its survival,
-        # and one matched by several has absorbed them.
-        n_matched_by = Counter(match_of.values())
-
-        target_ids = target.cluster_ids
-        transitions = []
-        produced: set[int] = set()
-        for row, source_id in enumerate(source.clusters):
-            if row in match_of:
-                column = match_of[row]
-                absorbed = n_matched_by[column] > 1
-                kind = TransitionType.ABSORBED if absorbed else TransitionType.SURVIVED
-                targets: tuple[int, ...] = (target_ids[column],)
-            elif row in split_of:
-                kind = TransitionType.SPLIT
-                targets = tuple(target_ids[column] for column in split_of[row])
-            else:
-                kind = TransitionType.DISAPPEARED
-                targets = ()
-            produced.update(targets)
-            transitions.append(ExternalTransition(kind, source_id, targets))
-
-        transitions.extend(
-            ExternalTransition(TransitionType.EMERGED, None, (target_id,))
-            for target_id in target_ids
-            if target_id not in produced
-        )
-        return tuple(transitions)
-
-    def _detect_internal_transitions(
-        self,
-        source: Clustering,
-        target: Clustering,
-        external: Iterable[ExternalTransition],
-    ) -> tuple[InternalTransition, ...]:
-        """Detect the internal transitions of the survived clusters (Table 2).
-
-        See :py:class:`InternalTransition` for the statistics compared.
-
-        :param source: The clustering at the earlier timepoint ``t_i``.
-        :param target: The clustering at the later timepoint ``t_j``.
-        :param external: The external transitions from ``source`` to ``target``.
-            Only the survived clusters are analysed.
-        :return: One internal transition for each survived cluster, in order.
-        """
+    def _internal_transition(
+        self, source: Clustering, source_id: int, target: Clustering, target_id: int
+    ) -> InternalTransition:
+        """The internal transitions of a survived cluster (Table 2)."""
         comparable = (
             source.n_features is not None and source.n_features == target.n_features
         )
+        before = _statistics(source, source_id) if comparable else None
+        after = _statistics(target, target_id) if comparable else None
+        if before is None or after is None:
+            return InternalTransition(source_id, target_id, frozenset(), skipped=True)
 
-        result = []
-        for transition in external:
-            if transition.kind is not TransitionType.SURVIVED:
-                continue
-            source_id = transition.source
-            assert source_id is not None, "Only an emerged cluster has no source."
-            (target_id,) = transition.targets
-            before = _statistics(source, source_id) if comparable else None
-            after = _statistics(target, target_id) if comparable else None
-            if before is None or after is None:
-                result.append(
-                    InternalTransition(source_id, target_id, frozenset(), skipped=True)
-                )
-            else:
-                kinds = self._internal_kinds(before, after)
-                result.append(InternalTransition(source_id, target_id, kinds))
-        return tuple(result)
-
-    def _internal_kinds(
-        self, before: _Statistics, after: _Statistics
-    ) -> frozenset[TransitionType]:
-        """The internal transitions of a cluster, given its statistics at ``t_i``
-        and ``t_j``."""
         kinds = set()
         if after.weight < (1 - self.epsilon) * before.weight:
             kinds.add(TransitionType.SHRUNK)
@@ -749,100 +704,7 @@ class MONIC:
         skew_shift = np.abs(after.skewness - before.skewness).max()
         if mean_shift > self.tau_mean * before.spread or skew_shift > self.tau_skew:
             kinds.add(TransitionType.SHIFTED)
-        return frozenset(kinds)
-
-    @staticmethod
-    def _advance_lifetimes(
-        lifetimes: Mapping[int, Lifetime],
-        source: Clustering,
-        target: Clustering,
-        overlap_weights: _OverlapWeights,
-        external: Iterable[ExternalTransition],
-        internal: Iterable[InternalTransition],
-    ) -> dict[int, Lifetime]:
-        """Lifetimes of the clusters of ``target``, given those of ``source``.
-
-        See :py:class:`Lifetime` for the rules. A survived cluster whose
-        internal analysis is missing from ``internal`` is treated like one whose
-        analysis was skipped.
-
-        :param lifetimes: The lifetime of every cluster of ``source``, by
-            cluster id.
-        :param source: The clustering at the earlier timepoint ``t_i``.
-        :param target: The clustering at the later timepoint ``t_j``.
-        :param overlap_weights: The overlap weights of ``source`` to ``target``.
-        :param external: The external transitions from ``source`` to ``target``.
-        :param internal: The internal transitions from ``source`` to ``target``.
-        :return: The lifetime of every cluster of ``target``, by cluster id.
-        """
-        unchanged = {
-            transition.source
-            for transition in internal
-            if not transition.skipped and not transition.kinds
-        }
-        intersections = overlap_weights.intersections
-        row_of = {cluster_id: row for row, cluster_id in enumerate(source.clusters)}
-        column_of = {
-            cluster_id: column for column, cluster_id in enumerate(target.clusters)
-        }
-
-        continued: dict[int, Lifetime] = {}
-        absorbed_by: dict[int, list[int]] = {}
-        for transition in external:
-            source_id = transition.source
-            if source_id is None:
-                # An emerged cluster continues no lifetime.
-                continue
-            if transition.kind is TransitionType.SURVIVED:
-                before = lifetimes[source_id]
-                continued[transition.targets[0]] = Lifetime(
-                    strict=before.strict + 1 if source_id in unchanged else 1,
-                    internal=before.internal + 1,
-                    absorption=before.absorption + 1,
-                )
-            elif transition.kind is TransitionType.ABSORBED:
-                absorbed_by.setdefault(transition.targets[0], []).append(source_id)
-
-        for target_id, source_ids in absorbed_by.items():
-            dominant = max(
-                source_ids,
-                key=lambda source_id: (
-                    intersections[row_of[source_id], column_of[target_id]],
-                    lifetimes[source_id].absorption,
-                    -row_of[source_id],
-                ),
-            )
-            continued[target_id] = Lifetime(
-                absorption=lifetimes[dominant].absorption + 1
-            )
-
-        return {
-            target_id: continued.get(target_id, Lifetime())
-            for target_id in target.clusters
-        }
-
-    @staticmethod
-    def _passforward_ratios(
-        external: Iterable[ExternalTransition],
-    ) -> PassforwardRatios:
-        """Survival and absorption ratios of a clustering (Definition 6).
-
-        :param external: The external transitions from the clustering to the
-            next.
-        :return: The ratios of the earlier clustering.
-        """
-        kinds = Counter(
-            transition.kind
-            for transition in external
-            if transition.kind is not TransitionType.EMERGED
-        )
-        n_clusters = sum(kinds.values())
-        if n_clusters == 0:
-            return PassforwardRatios(0.0, 0.0)
-        return PassforwardRatios(
-            survival=kinds[TransitionType.SURVIVED] / n_clusters,
-            absorption=kinds[TransitionType.ABSORBED] / n_clusters,
-        )
+        return InternalTransition(source_id, target_id, frozenset(kinds))
 
 
 def _check_invariants(
@@ -854,10 +716,13 @@ def _check_invariants(
     :param target: The later clustering of the report.
     :param report: The report to check.
     """
-    tolerance = 1e-9
-    timepoint = report.target_timepoint
+
+    def require(holds: bool, problem: str) -> None:
+        if not holds:
+            raise AssertionError(f"Timepoint {report.target_timepoint}: {problem}.")
 
     # Overlap matrix row sums.
+    tolerance = 1e-9
     assigned = frozenset().union(*target.clusters.values())
     for (cluster_id, instances), row_sum in zip(
         source.clusters.items(), report.overlap.sum(axis=1).tolist()
@@ -871,46 +736,48 @@ def _check_invariants(
             expected, holds = "1", abs(row_sum - 1.0) <= tolerance
         else:
             expected, holds = "at most 1", row_sum <= 1.0 + tolerance
-        if not holds:
-            raise AssertionError(
-                f"Timepoint {timepoint}: the overlaps of cluster {cluster_id} sum "
-                f"to {row_sum}, expected {expected}."
-            )
+        require(
+            holds,
+            f"the overlaps of cluster {cluster_id} sum to {row_sum}, expected {expected}",
+        )
 
     # Every cluster of the earlier clustering has exactly one external label.
     labelled = [t.source for t in report.external if t.source is not None]
-    if labelled != list(source.clusters):
-        raise AssertionError(
-            f"Timepoint {timepoint}: external transitions are for clusters "
-            f"{labelled}, expected one each for {list(source.clusters)}."
-        )
+    require(
+        labelled == list(source.clusters),
+        f"external transitions are for clusters {labelled}, expected one each "
+        f"for {list(source.clusters)}",
+    )
 
     # The four outcomes account for the whole of the earlier clustering.
     kinds = Counter(t.kind for t in report.external)
-    n_accounted = (
-        kinds[TransitionType.SURVIVED]
-        + kinds[TransitionType.ABSORBED]
-        + kinds[TransitionType.SPLIT]
-        + kinds[TransitionType.DISAPPEARED]
-    )
-    if n_accounted != len(source.clusters):
-        raise AssertionError(
-            f"Timepoint {timepoint}: {n_accounted} clusters survived, were "
-            f"absorbed, were split or disappeared, out of {len(source.clusters)}."
+    n_accounted = sum(
+        kinds[kind]
+        for kind in (
+            TransitionType.SURVIVED,
+            TransitionType.ABSORBED,
+            TransitionType.SPLIT,
+            TransitionType.DISAPPEARED,
         )
+    )
+    require(
+        n_accounted == len(source.clusters),
+        f"{n_accounted} clusters survived, were absorbed, were split or "
+        f"disappeared, out of {len(source.clusters)}",
+    )
 
     # Lifetime ordering.
-    if report.lifetimes.keys() != target.clusters.keys():
-        raise AssertionError(
-            f"Timepoint {timepoint}: lifetimes are for clusters "
-            f"{list(report.lifetimes)}, expected {list(target.clusters)}."
-        )
+    require(
+        report.lifetimes.keys() == target.clusters.keys(),
+        f"lifetimes are for clusters {list(report.lifetimes)}, expected "
+        f"{list(target.clusters)}",
+    )
     for cluster_id, lifetime in report.lifetimes.items():
-        if not 1 <= lifetime.strict <= lifetime.internal <= lifetime.absorption:
-            raise AssertionError(
-                f"Timepoint {timepoint}: cluster {cluster_id} has {lifetime}, "
-                "expected 1 <= strict <= internal <= absorption."
-            )
+        require(
+            1 <= lifetime.strict <= lifetime.internal <= lifetime.absorption,
+            f"cluster {cluster_id} has {lifetime}, expected 1 <= strict <= "
+            "internal <= absorption",
+        )
 
 
 class MonitorableClusterer(ABC):

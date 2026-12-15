@@ -10,7 +10,6 @@ from capymoa.evaluation.monic import (
     Clustering,
     ExternalTransition,
     TransitionType,
-    _overlap_weights,
     overlap,
 )
 
@@ -23,9 +22,8 @@ def _external(
     """External transitions from ``source`` to ``target``, as detected by a MONIC
     with the given thresholds."""
     monic = MONIC(tau=tau, tau_split=tau_split)
-    return monic._detect_external_transitions(
-        source, target, _overlap_weights(source, target)
-    )
+    monic.update(source)
+    return monic.update(target).external
 
 
 @st.composite

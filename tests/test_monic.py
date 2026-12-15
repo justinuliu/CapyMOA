@@ -11,9 +11,9 @@ from capymoa.evaluation.monic import (
     InternalTransition,
     Lifetime,
     PassforwardRatios,
+    TransitionReport,
     TransitionType,
     _check_invariants,
-    _overlap_weights,
     build_overlap_matrix,
     overlap,
 )
@@ -34,6 +34,25 @@ def _clustering(
     return Clustering(timepoint, clusters, weights)
 
 
+def _report(
+    source: Clustering,
+    target: Clustering,
+    lifetimes: dict[int, Lifetime] | None = None,
+    **thresholds: float,
+) -> TransitionReport:
+    """Report of a MONIC with the given thresholds that sees ``source`` and then
+    ``target``.
+
+    :param lifetimes: The lifetimes of the clusters of ``source``. Defaults to
+        those of a first clustering.
+    """
+    monic = MONIC(**thresholds)
+    monic.update(source)
+    if lifetimes is not None:
+        monic._lifetimes = dict(lifetimes)
+    return monic.update(target)
+
+
 def _external(
     source: Clustering,
     target: Clustering,
@@ -42,23 +61,7 @@ def _external(
 ) -> tuple[ExternalTransition, ...]:
     """External transitions from ``source`` to ``target``, as detected by a MONIC
     with the given thresholds."""
-    monic = MONIC(tau=tau, tau_split=tau_split)
-    return monic._detect_external_transitions(
-        source, target, _overlap_weights(source, target)
-    )
-
-
-def _advance_lifetimes(
-    lifetimes: dict[int, Lifetime],
-    source: Clustering,
-    target: Clustering,
-    external: tuple[ExternalTransition, ...],
-    internal: tuple[InternalTransition, ...],
-) -> dict[int, Lifetime]:
-    """Lifetimes of the clusters of ``target``, given those of ``source``."""
-    return MONIC._advance_lifetimes(
-        lifetimes, source, target, _overlap_weights(source, target), external, internal
-    )
+    return _report(source, target, tau=tau, tau_split=tau_split).external
 
 
 # Five clusters at t_i over instances 1..19.
@@ -550,13 +553,13 @@ def _internal(
         target_weights or dict.fromkeys(target_points, 1.0),
         target_points,
     )
-    external = _external(source, target)
-    assert external == (ExternalTransition(TransitionType.SURVIVED, 0, (5,)),)
-
+    monic = MONIC(**thresholds)
+    monic.update(source)
     with np.errstate(all="raise"):
-        (internal,) = MONIC(**thresholds)._detect_internal_transitions(
-            source, target, external
-        )
+        report = monic.update(target)
+    assert report.external == (ExternalTransition(TransitionType.SURVIVED, 0, (5,)),)
+
+    (internal,) = report.internal
     return internal
 
 
@@ -724,9 +727,7 @@ def test_internal_skipped_without_points(missing: str):
         1, {5: set(points)}, weights, None if missing != "source" else points
     )
 
-    internal = MONIC()._detect_internal_transitions(
-        source, target, _external(source, target)
-    )
+    internal = _report(source, target).internal
 
     assert internal == (InternalTransition(0, 5, frozenset(), skipped=True),)
 
@@ -745,8 +746,8 @@ def test_internal_only_for_survived_clusters():
         {r: 1.0 for r in (0, 1, 2, 3, 4, 5, 10, 11)},
         points,
     )
-    external = _external(source, target)
-    assert [t.kind for t in external] == [
+    report = _report(source, target)
+    assert [t.kind for t in report.external] == [
         SURVIVED,
         ABSORBED,
         ABSORBED,
@@ -754,9 +755,7 @@ def test_internal_only_for_survived_clusters():
         EMERGED,
     ]
 
-    internal = MONIC()._detect_internal_transitions(source, target, external)
-
-    assert internal == (InternalTransition(0, 5, frozenset(), skipped=False),)
+    assert report.internal == (InternalTransition(0, 5, frozenset(), skipped=False),)
 
 
 @pytest.mark.parametrize("name", ["epsilon", "delta", "tau_mean", "tau_skew"])
@@ -799,17 +798,11 @@ def _lifetime_history(
     clusterings: list[dict[int, set[int]]], tau: float = 0.5
 ) -> list[dict[int, Lifetime]]:
     """Lifetimes of the clusters of each clustering, starting from nothing."""
-    history = []
-    lifetimes: dict[int, Lifetime] = {}
-    source = Clustering(-1, {}, {})
-    for timepoint, clusters in enumerate(clusterings):
-        target = _unit_clustering(timepoint, clusters)
-        external = _external(source, target, tau=tau)
-        internal = MONIC()._detect_internal_transitions(source, target, external)
-        lifetimes = _advance_lifetimes(lifetimes, source, target, external, internal)
-        history.append(lifetimes)
-        source = target
-    return history
+    monic = MONIC(tau=tau)
+    return [
+        monic.update(_unit_clustering(timepoint, clusters)).lifetimes
+        for timepoint, clusters in enumerate(clusterings)
+    ]
 
 
 # Five timepoints, with tau = 0.6. Cluster ids are 10 * timepoint + position.
@@ -908,52 +901,41 @@ def test_absorption_continues_the_heavier_cluster():
     # younger and contributes 3.
     source = _unit_clustering(0, {0: {1, 2}, 1: {3, 4, 5}})
     target = _unit_clustering(1, {5: {1, 2, 3, 4, 5}})
-    external = _external(source, target)
 
-    lifetimes = _advance_lifetimes(
-        {0: Lifetime(4, 6, 7), 1: Lifetime(1, 2, 2)}, source, target, external, ()
-    )
+    report = _report(source, target, {0: Lifetime(4, 6, 7), 1: Lifetime(1, 2, 2)})
 
-    assert lifetimes == {5: Lifetime(1, 1, 3)}
+    assert report.lifetimes == {5: Lifetime(1, 1, 3)}
 
 
 def test_absorption_tie_continues_the_longer_lived_cluster():
     source = _unit_clustering(0, {0: {1, 2}, 1: {3, 4}})
     target = _unit_clustering(1, {5: {1, 2, 3, 4}})
-    external = _external(source, target)
 
-    lifetimes = _advance_lifetimes(
-        {0: Lifetime(1, 2, 2), 1: Lifetime(4, 6, 7)}, source, target, external, ()
-    )
+    report = _report(source, target, {0: Lifetime(1, 2, 2), 1: Lifetime(4, 6, 7)})
 
-    assert lifetimes == {5: Lifetime(1, 1, 8)}
+    assert report.lifetimes == {5: Lifetime(1, 1, 8)}
 
 
 def test_split_extends_no_lifetime():
     source = _unit_clustering(0, {0: {1, 2, 3, 4}})
     target = _unit_clustering(1, {5: {1, 2}, 6: {3, 4}})
-    external = _external(source, target, tau=0.6)
-    assert [t.kind for t in external] == [SPLIT]
+    report = _report(source, target, {0: Lifetime(4, 6, 7)}, tau=0.6)
+    assert [t.kind for t in report.external] == [SPLIT]
 
-    lifetimes = _advance_lifetimes({0: Lifetime(4, 6, 7)}, source, target, external, ())
-
-    assert lifetimes == {5: Lifetime(1, 1, 1), 6: Lifetime(1, 1, 1)}
+    assert report.lifetimes == {5: Lifetime(1, 1, 1), 6: Lifetime(1, 1, 1)}
 
 
 def test_match_takes_priority_over_split_child_for_lifetime():
     # Cluster 5 is the survival of cluster 0 and a split child of cluster 1.
     source = _unit_clustering(0, {0: {1, 2, 3, 4}, 1: {10, 11, 12, 13, 14, 15}})
     target = _unit_clustering(1, {5: {1, 2, 3, 4, 10, 11, 12}, 6: {13, 14, 15}})
-    external = _external(source, target, tau=0.7)
-    internal = MONIC()._detect_internal_transitions(source, target, external)
-    assert [t.kind for t in external] == [SURVIVED, SPLIT]
-
-    lifetimes = _advance_lifetimes(
-        {0: Lifetime(3, 3, 3), 1: Lifetime(5, 5, 5)}, source, target, external, internal
+    report = _report(
+        source, target, {0: Lifetime(3, 3, 3), 1: Lifetime(5, 5, 5)}, tau=0.7
     )
+    assert [t.kind for t in report.external] == [SURVIVED, SPLIT]
 
     # Cluster 5 expanded, so its strict lifetime restarts.
-    assert lifetimes == {5: Lifetime(1, 4, 4), 6: Lifetime(1, 1, 1)}
+    assert report.lifetimes == {5: Lifetime(1, 4, 4), 6: Lifetime(1, 1, 1)}
 
 
 def test_skipped_internal_analysis_restarts_strict_lifetime():
@@ -961,22 +943,17 @@ def test_skipped_internal_analysis_restarts_strict_lifetime():
     # be shown to be free of internal transitions.
     source = _clustering(0, {0: {1, 2}})
     target = _clustering(1, {5: {1, 2}})
-    external = _external(source, target)
-    internal = MONIC()._detect_internal_transitions(source, target, external)
-    assert internal == (InternalTransition(0, 5, frozenset(), skipped=True),)
+    report = _report(source, target, {0: Lifetime(3, 3, 3)})
+    assert report.internal == (InternalTransition(0, 5, frozenset(), skipped=True),)
 
-    lifetimes = _advance_lifetimes(
-        {0: Lifetime(3, 3, 3)}, source, target, external, internal
-    )
-
-    assert lifetimes == {5: Lifetime(1, 4, 4)}
+    assert report.lifetimes == {5: Lifetime(1, 4, 4)}
 
 
 def test_ratios_when_everything_survives():
     source = _unit_clustering(0, {0: {1, 2}, 1: {3, 4}, 2: {5}})
     target = _unit_clustering(1, {5: {1, 2}, 6: {3, 4}, 7: {5}, 8: {9}})
 
-    ratios = MONIC._passforward_ratios(_external(source, target))
+    ratios = _report(source, target).ratios
 
     assert ratios == PassforwardRatios(survival=1.0, absorption=0.0)
     assert ratios.passforward == 1.0
@@ -986,7 +963,7 @@ def test_ratios_when_everything_dies():
     source = _unit_clustering(0, {0: {1, 2}, 1: {3, 4}, 2: {5}})
     target = _unit_clustering(1, {5: {10, 11}})
 
-    ratios = MONIC._passforward_ratios(_external(source, target))
+    ratios = _report(source, target).ratios
 
     assert ratios == PassforwardRatios(survival=0.0, absorption=0.0)
     assert ratios.passforward == 0.0
@@ -997,7 +974,7 @@ def test_ratios_mixed():
     source = _unit_clustering(0, {0: {1, 2}, 1: {3, 4}, 2: {5, 6}, 3: {7, 8}})
     target = _unit_clustering(1, {5: {1, 2}, 6: {3, 4, 5, 6}, 7: {9}})
 
-    ratios = MONIC._passforward_ratios(_external(source, target))
+    ratios = _report(source, target).ratios
 
     assert ratios == PassforwardRatios(survival=0.25, absorption=0.5)
     assert ratios.passforward == 0.75
@@ -1008,16 +985,16 @@ def test_ratios_do_not_count_splits():
     source = _unit_clustering(0, {0: {1, 2}, 1: {3, 4, 5, 6}})
     target = _unit_clustering(1, {5: {1, 2}, 6: {3, 4}, 7: {5, 6}})
 
-    ratios = MONIC._passforward_ratios(_external(source, target, tau=0.6))
+    ratios = _report(source, target, tau=0.6).ratios
 
     assert ratios == PassforwardRatios(survival=0.5, absorption=0.0)
 
 
 def test_ratios_of_empty_clustering_are_zero():
     target = _unit_clustering(1, {5: {1, 2}})
-    external = _external(Clustering(0, {}, {}), target)
+    report = _report(Clustering(0, {}, {}), target)
 
-    assert MONIC._passforward_ratios(external) == PassforwardRatios(0.0, 0.0)
+    assert report.ratios == PassforwardRatios(0.0, 0.0)
 
 
 # MONIC over a sequence of clusterings.
@@ -1038,16 +1015,13 @@ def test_monic_reports_first_clustering_as_emerged():
     assert report.ratios == PassforwardRatios(0.0, 0.0)
 
 
-def test_monic_matches_step_by_step_lifetimes():
+def test_monic_reports_over_five_timepoints():
     monic = MONIC(tau=0.6)
     reports = [
         monic.update(_unit_clustering(timepoint, clusters))
         for timepoint, clusters in enumerate(FIVE_TIMEPOINTS)
     ]
 
-    assert [report.lifetimes for report in reports] == _lifetime_history(
-        FIVE_TIMEPOINTS, tau=0.6
-    )
     assert [report.source_timepoint for report in reports] == [None, 0, 1, 2, 3]
     assert monic.lifetimes == reports[-1].lifetimes
     # t2 -> t3: one survival, one split and two absorptions out of four clusters.
