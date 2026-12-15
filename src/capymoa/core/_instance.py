@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from itertools import count
 from typing import TYPE_CHECKING, TypeVar
 
 import numpy as np
@@ -91,6 +92,8 @@ class Instance:
     a class label or target value respectively.
     """
 
+    _id_counter = count(start=0)
+
     def __init__(
         self, schema: "Schema", instance: InstanceExample | FeatureVector
     ) -> None:
@@ -114,6 +117,8 @@ class Instance:
             self._x = instance.astype(np.double)
         else:
             raise TypeError(f"Given instance type unsupported: {type(instance)}")
+
+        self._id = next(Instance._id_counter)
 
     @classmethod
     def from_java_instance(
@@ -218,6 +223,26 @@ class Instance:
     def schema(self) -> "Schema":
         """Returns the schema of the instance and the stream it belongs to."""
         return self._schema
+
+    @property
+    def id(self) -> int:
+        """Returns an id that no other instance created in this process shares.
+
+        Every instance takes the next value of one counter when it is created,
+        whatever stream it comes from. The ids of a stream are therefore not
+        necessarily consecutive, and change if the stream is read again. Ids are
+        not unique across processes.
+
+        >>> from capymoa.stream import Schema
+        >>> from capymoa.core import Instance
+        >>> import numpy as np
+        >>> schema = Schema.from_custom(["f1", "f2", "target"], "target")
+        >>> first = Instance.from_array(schema, np.array([0.1, 0.2]))
+        >>> second = Instance.from_array(schema, np.array([0.1, 0.2]))
+        >>> first.id < second.id
+        True
+        """
+        return self._id
 
     @property
     def x(self) -> FeatureVector:
