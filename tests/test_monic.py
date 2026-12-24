@@ -60,6 +60,7 @@ def _report(
     source: MONICClustering,
     target: MONICClustering,
     lifetimes: dict[int, Lifetime] | None = None,
+    /,
     **thresholds: float,
 ) -> TransitionReport:
     """Report of a MONIC with the given thresholds that sees ``source`` and then

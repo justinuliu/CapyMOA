@@ -17,16 +17,19 @@
 # # Monitoring cluster transitions with MONIC
 #
 # A clusterer tells you what the clusters are now. MONIC tells you what happened to
-# them since last time: which clusters *survived*, which were *absorbed* by another,
-# which were *split*, which *disappeared* and which *emerged*. For the survivors it
-# also reports *internal* transitions: whether a cluster shrank or expanded, became
-# more compact or more diffuse, or shifted.
+# them since last time. A cluster can:
 #
-# This tutorial runs MONIC on a stream whose clusters change at known moments, so
-# that the reported transitions can be checked against what really happened.
+# - **survive**: it is still there,
+# - be **absorbed**: it is now part of a larger cluster,
+# - **split** into several clusters,
+# - **disappear**, or
+# - **emerge**: it is new.
+#
+# References:
 #
 # * Spiliopoulou, M., Ntoutsi, I., Theodoridis, Y., & Schult, R. (2006).
 #   MONIC: modeling and monitoring cluster transitions. KDD '06.
+# * Hartigan, J. A. (1975). Clustering Algorithms. John Wiley & Sons.
 #
 # <span style="color:red">This is an experimental API might change significantly in the near future.</span>
 #
@@ -34,404 +37,331 @@
 #
 # *More information about CapyMOA can be found at* https://www.capymoa.org.
 #
-# **last update on 23/12/2026**
+# **last update on 29/12/2026**
 
 # %% [markdown]
-# ## A stream with known transitions
+# ## A stream with known changes
 #
-# The stream is a mixture of two-dimensional Gaussian clusters. Each instance is
-# drawn from one of the clusters active at that moment.
+# We make a stream of two-dimensional clusters that changes every 2000 instances, so
+# we know what MONIC should find.
 #
-# | Instance | What happens |
+# | Instance | Change |
 # |---|---|
-# | 0 | Clusters at (0, 0), (12, 0), (0, 12) and (-12, 0) |
-# | 2000 | A cluster emerges at (0, -12) |
-# | 3000 | The cluster at (12, 0) is replaced by two, at (12, 3.5) and (12, -4.2) |
-# | 5000 | The cluster at (0, 12) dies |
-# | 7000 | The cluster at (-12, 0) is replaced by three, 4 away from it |
-#
-# The first replacement is lopsided on purpose: (12, 3.5) is nearer to the old
-# cluster than (12, -4.2), so it inherits about three quarters of the old instances.
+# | 2000 | A cluster emerges at the bottom |
+# | 4000 | The two clusters on the right merge |
+# | 6000 | The cluster at the top disappears |
+# | 8000 | The cluster on the left splits in three |
 
 # %%
-import math
-
 import numpy as np
 
 from capymoa.stream import NumpyStream
 
-N_INSTANCES = 12_000
-CHECK_INTERVAL = 1000
 
-
-def active_centres(i: int) -> list[tuple[float, float]]:
-    """The centres of the clusters that instance ``i`` can be drawn from."""
-    centres = [(0.0, 0.0)]
-    if i < 3000:
-        centres += [(12.0, 0.0)]
-    else:
-        centres += [(12.0, 3.5), (12.0, -4.2)]
-    if i < 5000:
-        centres += [(0.0, 12.0)]
-    if i < 7000:
-        centres += [(-12.0, 0.0)]
-    else:
-        centres += [
-            (-12.0 + 4 * math.cos(math.radians(a)), 4 * math.sin(math.radians(a)))
-            for a in (90, 210, 330)
-        ]
+def centres_at(i: int) -> list[tuple[float, float]]:
+    """The centres of the clusters that instance ``i`` can come from."""
+    centres = [(0, 0)]
+    centres += [(12, 4), (12, -4)] if i < 4000 else [(12, 0)]
+    centres += [(-12, 0)] if i < 8000 else [(-12, 4), (-15.5, -2), (-8.5, -2)]
     if i >= 2000:
-        centres += [(0.0, -12.0)]
+        centres += [(0, -12)]
+    if i < 6000:
+        centres += [(0, 12)]
     return centres
 
 
-def drifting_stream(seed: int = 1) -> NumpyStream:
-    rng = np.random.default_rng(seed)
-    points = np.empty((N_INSTANCES, 2))
-    for i in range(N_INSTANCES):
-        centres = active_centres(i)
-        points[i] = rng.normal(centres[rng.integers(len(centres))], 0.5)
-    # NumpyStream needs a target. It is not used.
-    return NumpyStream(
-        points, np.zeros(N_INSTANCES, dtype=int), target_type="categorical"
+def make_stream(n_instances: int = 10_000) -> NumpyStream:
+    rng = np.random.default_rng(1)
+    X = np.array(
+        [rng.normal(rng.choice(centres_at(i)), 0.5) for i in range(n_instances)]
     )
+    y = np.zeros(n_instances, dtype=int)  # The stream needs a target. It is not used.
+    return NumpyStream(X, y, target_type="categorical")
 
+
+schema = make_stream().get_schema()
 
 # %% [markdown]
 # ## A clusterer that MONIC can monitor
 #
-# MONIC compares two clusterings instance by instance: the overlap of two clusters is
-# the share of one cluster's instances found in the other. So a clusterer can be
-# monitored only if it can say which instances are in which cluster. It says so by
-# implementing `MonitorableClusterer`, whose one method, `get_clustering()`,
-# returns a `MONICClustering` of the current state of its model:
+# MONIC compares the instances of two clusterings, so a clusterer must say which
+# instances are in which cluster. It does so with one method, `get_clustering()`. Some
+# clusterers of CapyMOA already have it. Here we write a small one to show how.
 #
-# - `clusters` maps each cluster id to the ids of its instances. An instance must
-#   keep its id from one clustering to the next.
-# - `weights` gives every instance the model still holds an ageing weight in
-#   `[0, 1]`, including instances that are in no cluster. An instance left out has
-#   aged out.
-# - `instances` maps each instance id to its `Instance`. Their features are used
-#   for the internal transitions.
-# - `timepoint` must increase from one clustering to the next.
-#
-# The clusterers that come with CapyMOA report cluster centres but not their members,
-# so this tutorial writes a small clusterer of its own.
-#
-# - It keeps the instances of the last two timepoints, each with weight 1, like the
-#   sliding window of size 2 in the paper. An instance's id is its position in the
-#   stream, counted by the clusterer.
-# - Its clusters come from the most recent timepoint only. Each instance joins the
-#   nearest centre within `radius`, moving it to the mean of its members, or else
-#   starts a new centre. Centres with fewer than `min_size` members are dropped.
-# - Every instance it keeps belongs to its nearest centre, unless that is farther
-#   than `max_distance`. Such an instance is noise: it is still held, but in no
-#   cluster.
-#
-# Its defaults are tuned to the stream above. With `radius=3.0`, for example, one
-# of the clusters that appear at timepoint 7 gets two centres.
+# It is called `WindowedLeader` because it runs the leader algorithm (Hartigan, 1975)
+# on a sliding window: an instance that is far from every centre starts (leads) a new
+# cluster.
 
 # %%
 from collections import deque
 
-from capymoa.base import Clusterer, ClusteringResult
 from capymoa.cluster.monic import MONICClustering, MonitorableClusterer
-from capymoa.core import Instance
 
 
-class WindowedLeader(Clusterer, MonitorableClusterer):
-    def __init__(
-        self,
-        schema,
-        window: int = 2000,
-        recent: int = 1000,
-        radius: float = 4.0,
-        max_distance: float = 6.0,
-        min_size: int = 20,
-    ):
-        super().__init__(schema)
+class WindowedLeader(MonitorableClusterer):
+    def __init__(self, window: int = 2000, recent: int = 1000, radius: float = 5.5):
+        self.window = deque(maxlen=window)  # Pairs of an instance id and an instance.
         self.recent = recent
         self.radius = radius
-        self.max_distance = max_distance
-        self.min_size = min_size
         self.instances_seen = 0
-        # Each instance held and its id, oldest first.
-        self.window: deque[tuple[int, Instance]] = deque(maxlen=window)
 
-    def __str__(self) -> str:
-        return "WindowedLeader"
-
-    def train(self, instance: Instance) -> None:
+    def train(self, instance):
         self.window.append((self.instances_seen, instance))
         self.instances_seen += 1
 
-    def _leaders(self) -> tuple[list[np.ndarray], list[int]]:
-        """The centres found in the most recent instances, and their sizes."""
-        centres: list[np.ndarray] = []
-        sizes: list[int] = []
-        for _, instance in list(self.window)[-self.recent :]:
-            x = instance.x
-            distances = [np.linalg.norm(x - centre) for centre in centres]
-            if distances and min(distances) <= self.radius:
-                nearest = int(np.argmin(distances))
-                sizes[nearest] += 1
-                centres[nearest] += (x - centres[nearest]) / sizes[nearest]
-            else:
-                centres.append(x.copy())
-                sizes.append(1)
-        kept = [i for i, size in enumerate(sizes) if size >= self.min_size]
-        return [centres[i] for i in kept], [sizes[i] for i in kept]
-
     def get_clustering(self) -> MONICClustering:
-        ids = [instance_id for instance_id, _ in self.window]
-        points = np.array([instance.x for _, instance in self.window])
-        centres = np.array(self._leaders()[0])
-        clusters: dict[int, set[int]] = {}
-        if len(centres) > 0:
-            distances = np.linalg.norm(points[:, np.newaxis] - centres, axis=2)
-            for instance_id, nearest, distance in zip(
-                ids, distances.argmin(axis=1), distances.min(axis=1)
-            ):
-                if distance <= self.max_distance:
-                    clusters.setdefault(int(nearest), set()).add(instance_id)
+        # Find the centres in the most recent instances.
+        centres = []
+        for _, instance in list(self.window)[-self.recent :]:
+            if all(np.linalg.norm(instance.x - c) > self.radius for c in centres):
+                centres.append(instance.x)
+
+        # Put each instance in the window in the cluster of its nearest centre.
+        clusters = {}
+        for instance_id, instance in self.window:
+            distances = np.linalg.norm(instance.x - np.array(centres), axis=1)
+            if distances.min() <= self.radius:
+                clusters.setdefault(int(distances.argmin()), set()).add(instance_id)
+
         return MONICClustering(
             timepoint=self.instances_seen,
-            clusters=clusters,
-            weights=dict.fromkeys(ids, 1.0),
-            instances=dict(self.window),
+            clusters=clusters,  # Cluster id -> ids of its instances
+            weights={i: 1.0 for i, _ in self.window},  # Instance id -> weight
+            instances=dict(self.window),  # Instance id -> instance
         )
-
-    # The rest of the Clusterer interface. The centres are macro-clusters.
-    def implements_macro_clusters(self) -> bool:
-        return True
-
-    def implements_micro_clusters(self) -> bool:
-        return False
-
-    def _get_clusters_centers(self):
-        return [centre.tolist() for centre in self._leaders()[0]]
-
-    def _get_clusters_weights(self):
-        return [float(size) for size in self._leaders()[1]]
-
-    def _get_clusters_radii(self):
-        return [self.radius] * len(self._leaders()[0])
-
-    def get_clustering_result(self):
-        return ClusteringResult(
-            self._get_clusters_centers(),
-            self._get_clusters_weights(),
-            self._get_clusters_radii(),
-            [],
-        )
-
-    def _get_micro_clusters_centers(self):
-        return []
-
-    def _get_micro_clusters_weights(self):
-        return []
-
-    def _get_micro_clusters_radii(self):
-        return []
-
-    def get_micro_clustering_result(self):
-        return ClusteringResult([], [], [], [])
 
 
 # %% [markdown]
-# ## Running the monitor
+# The window must be longer than the time between two clusterings. Otherwise they share
+# no instances, and MONIC cannot compare them.
 #
-# The clusterer is trained on the stream. Every `CHECK_INTERVAL` instances is a
-# *timepoint*, at which `MONIC` is given the clusterer's clustering. It compares it
-# with the clustering of the previous timepoint and returns a `TransitionReport`.
+# ## Running MONIC
 #
-# Like a learner, `MONIC` is given the schema of the stream. The instances must
-# have a compatible schema, and only their numeric features are used for the internal
-# transitions.
+# Every 1000 instances is a *timepoint*. At each one, we give MONIC the current
+# clustering, and it returns a report of what changed since the last one.
 
 # %%
 from capymoa.cluster import MONIC
 
-stream = drifting_stream()
-clusterer = WindowedLeader(stream.get_schema())
-monic = MONIC(stream.get_schema(), tau=0.5, tau_split=0.1)
 
-clusterings = []
-reports = []
-n_instances = 0
-while stream.has_more_instances():
-    clusterer.train(stream.next_instance())
-    n_instances += 1
-    if n_instances % CHECK_INTERVAL == 0:
-        clusterings.append(clusterer.get_clustering())
-        reports.append(monic.update(clusterings[-1]))
+def monitor(clusterer):
+    """Train a clusterer on the stream and monitor it at every timepoint."""
+    monic = MONIC(schema)
+    clusterings, reports = [], []
+    for n_seen, instance in enumerate(make_stream(), start=1):
+        clusterer.train(instance)
+        if n_seen % 1000 == 0:
+            clusterings.append(clusterer.get_clustering())
+            reports.append(monic.update(clusterings[-1]))
+    return clusterings, reports
+
+
+clusterings, reports = monitor(WindowedLeader())
 
 # %% [markdown]
-# ### Transition log
-#
-# Each timepoint is headed by the passforward ratio of the previous clustering: the
-# portion of its clusters that survived or were absorbed.
-
+# This is the report at timepoint 8, just after the cluster on the left split. The
+# numbers are cluster ids.
 
 # %%
-def where(clustering: MONICClustering, cluster_id: int) -> str:
-    """Describe a cluster by where it is, since its id means nothing over time."""
-    points = [
-        clustering.instances[instance].x for instance in clustering.clusters[cluster_id]
+for transition in reports[8].external:
+    print(transition.kind.name, transition.source, "->", transition.targets)
+
+# %% [markdown]
+# `reports[8].internal` tells how each surviving cluster changed: in size, in
+# compactness or in location.
+#
+# ### The history of the clusters
+#
+# Each line is a cluster, and time runs from left to right. Labels give the location of
+# a cluster.
+
+# %% tags=["hide-input"] jupyter={"source_hidden": true}
+import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
+
+STYLE = {
+    "SURVIVED": ("#b5b5b5", "o"),
+    "EMERGED": ("#2a78d6", "o"),
+    "SPLIT": ("#4a3aa7", "D"),
+    "ABSORBED": ("#1baf7a", "s"),
+    "DISAPPEARED": ("#eb6834", "X"),
+    "NOISE": ("#666666", "x"),
+}
+
+
+def add_legend(fig, names):
+    handles = [
+        Line2D([], [], color=color, marker=marker, ms=8, lw=0, label=name.lower())
+        for name, (color, marker) in STYLE.items()
+        if name in names
     ]
-    x, y = np.mean(points, axis=0).round().astype(int)
-    return f"({x}, {y})"
+    fig.legend(handles=handles, loc="outside lower center", ncols=6, frameon=False)
 
 
-previous = None
-for timepoint, (clustering, report) in enumerate(zip(clusterings, reports)):
-    internal = {
-        t.source: sorted(kind.name for kind in t.kinds) for t in report.internal
-    }
-    print(
-        f"timepoint {timepoint:2d}  "
-        f"instances {(timepoint + 1) * CHECK_INTERVAL:5d}  "
-        f"clusters {len(clustering.clusters)}  "
-        f"passforward {report.ratios.passforward:.2f}"
+def plot_history(clusterings, reports, title):
+    """Draw each cluster as a lane, and each transition as a line between lanes."""
+    fig, ax = plt.subplots(figsize=(10, 4), layout="constrained")
+    last = len(reports) - 1
+    lanes = {}  # The lane of each cluster of the last timepoint.
+    for t, (clustering, report) in enumerate(zip(clusterings, reports)):
+        new_lanes = {}
+        for e in report.external:
+            for target in e.targets:
+                if target not in new_lanes:
+                    # Continue the lane of the old cluster, or take a free one.
+                    lane = lanes.get(e.source)
+                    if lane is None or lane in new_lanes.values():
+                        used = {*lanes.values(), *new_lanes.values()}
+                        lane = min(set(range(len(used) + 1)) - used)
+                    new_lanes[target] = lane
+        labelled = set(new_lanes) if t == last else set()
+        for e in report.external:
+            color, marker = STYLE[e.kind.name]
+            changed = e.kind.name != "SURVIVED"
+            start = lanes.get(e.source)
+            for end in [new_lanes[target] for target in e.targets] or [start]:
+                if start is not None:
+                    ax.plot([t - 1, t], [start, end], color=color, lw=2, zorder=1)
+                ax.scatter(
+                    t,
+                    end,
+                    s=90 if changed else 40,
+                    color=color,
+                    marker=marker,
+                    edgecolors="white",
+                    linewidths=1.5,
+                    zorder=3 if changed else 2,
+                )
+            if changed:
+                labelled.update(e.targets)
+        for target in labelled:
+            members = clustering.clusters[target]
+            x, y = np.mean([clustering.instances[i].x for i in members], axis=0)
+            ax.annotate(
+                f"({round(x)}, {round(y)})",
+                (t, new_lanes[target]),
+                (8, 0) if t == last else (0, 8),
+                textcoords="offset points",
+                fontsize=8,
+                zorder=2,
+                ha="left" if t == last else "center",
+                va="center" if t == last else "bottom",
+                bbox={"fc": "white", "ec": "none", "pad": 0.5},
+            )
+        lanes = new_lanes
+    ax.set(title=title, xlabel="timepoint", xticks=range(len(reports)), yticks=[])
+    ax.margins(y=0.12)
+    ax.invert_yaxis()
+    ax.spines[["left", "right", "top"]].set_visible(False)
+    add_legend(fig, {e.kind.name for report in reports for e in report.external})
+    plt.show()
+
+
+plot_history(clusterings, reports, "WindowedLeader")
+
+# %% [markdown]
+# MONIC finds all four changes, at timepoints 2, 4, 6 and 8.
+#
+# ### The instances behind a transition
+#
+# These are the instances in the window before and after each change. Each cluster has
+# the colour of its transition.
+
+
+# %% tags=["hide-input"] jupyter={"source_hidden": true}
+def plot_before_after(clusterings, reports, timepoints):
+    """Draw the instances before and after a transition, coloured by the transition."""
+    fig, axes = plt.subplots(
+        2,
+        len(timepoints),
+        figsize=(10, 5.5),
+        sharex=True,
+        sharey=True,
+        layout="constrained",
     )
-    for transition in report.external:
-        source = (
-            ""
-            if previous is None or transition.source is None
-            else where(previous, transition.source)
-        )
-        targets = ", ".join(where(clustering, target) for target in transition.targets)
-        changes = " ".join(internal.get(transition.source, []))
-        print(f"    {transition.kind.name:<12}{source:>10} -> {targets:<28}{changes}")
-    previous = clustering
+    names = set()
+    for column, t in zip(axes.T, timepoints):
+        before = {e.source: e.kind.name for e in reports[t].external}
+        after = {i: e.kind.name for e in reports[t].external for i in e.targets}
+        for ax, when, kinds in zip(column, (t - 1, t), (before, after)):
+            clustering = clusterings[when]
+            clustered = set().union(*clustering.clusters.values())
+            groups = [(kinds[c], ids) for c, ids in clustering.clusters.items()]
+            groups.append(("NOISE", clustering.weights.keys() - clustered))
+            for name, ids in groups:
+                if ids:
+                    names.add(name)
+                    points = np.array([clustering.instances[i].x for i in ids])
+                    ax.scatter(*points.T, s=5, color=STYLE[name][0], lw=0)
+            ax.set(title=f"timepoint {when}", aspect="equal")
+            ax.spines[["right", "top"]].set_visible(False)
+    axes[0, 0].set_ylabel("before")
+    axes[1, 0].set_ylabel("after")
+    add_legend(fig, names)
+    plt.show()
+
+
+plot_before_after(clusterings, reports, timepoints=[2, 4, 6, 8])
 
 # %% [markdown]
-# Compare the log with the table at the top.
+# The window still holds instances from before the change. MONIC looks at where they are
+# now. At timepoint 8, for example, the old instances on the left are shared among three
+# new clusters, so it reports a split.
 #
-# - **Timepoint 2**: the cluster at (0, -12) emerges.
-# - **Timepoint 3**: the cluster at (12, 0) is reported as *surviving*, and a second
-#   cluster as emerged, although the data says it was replaced by two. With `tau=0.5`
-#   that is what the definition gives: three quarters of the old cluster went to one
-#   place, which makes that place its match. It is a split only for a `tau` above
-#   that share, as the sweep below shows.
-# - **Timepoint 5**: the cluster at (0, 12) disappears. Its instances of the previous
-#   timepoint are still held, but they are farther than `max_distance` from every
-#   centre, so they are in no cluster.
-# - **Timepoint 7**: the cluster at (-12, 0) is split in three.
+# Two thresholds of `MONIC` control this:
 #
-# A split is seen because the clusterer holds the instances of two timepoints but
-# finds its centres in the last one only. After a change, the instances of the
-# previous timepoint are assigned to the new centres, and that is how MONIC traces
-# where an old cluster went. MONIC describes what the clusterer's model does, so a
-# transition is seen when the model reacts, not when the data changes.
+# - `tau` (default 0.5): the share of a cluster that must end up in one new cluster for
+#   the two to match.
+# - `tau_split` (default 0.1): the share that a new cluster must get to count as a piece
+#   of a split.
 #
-# The clusters are located by the mean of their instances, which lags behind the
-# data for one timepoint after a change: (12, 2) at timepoint 3 is the cluster the
-# stream puts at (12, 3.5), still holding instances of the old one.
+# ## Monitoring the clusterers of CapyMOA
 #
-# The survivors also carry internal transitions. Most are `SHRUNK` or `EXPANDED`:
-# each instance is drawn from one of the active clusters, so every cluster's share
-# of the stream changes whenever the number of clusters does.
-
-# %% [markdown]
-# ### Passforward ratio per timepoint
+# A clusterer that already has `get_clustering()` needs no extra code. We start with
+# DenStream, which finds the number of clusters itself. Its window is set by `horizon`.
 
 # %%
+from capymoa.cluster import Denstream_with_dbscan
+
+denstream = monitor(Denstream_with_dbscan(schema, horizon=2000, epsilon=1.0))
+plot_history(*denstream, "DenStream")
+
+# %% [markdown]
+# DenStream sees the same changes in another way, because it forgets old clusters slowly.
+# When the cluster on the left splits, the old cluster is still there at timepoint 8, so
+# MONIC reports three new clusters. The old one disappears at timepoint 9.
+#
+# Clustream with k-means works the same way, but its window is set by `time_window`. Here
+# we count the transitions of all three clusterers.
+
+# %%
+from collections import Counter
+
 import pandas as pd
 
-pd.DataFrame(
-    {
-        "survival": [report.ratios.survival for report in reports],
-        "absorption": [report.ratios.absorption for report in reports],
-        "passforward": [report.ratios.passforward for report in reports],
-    }
-).rename_axis("timepoint").round(2)
+from capymoa.cluster import Clustream_with_kmeans
+
+runs = {
+    "WindowedLeader": (clusterings, reports),
+    "DenStream": denstream,
+    "Clustream with k-means": monitor(
+        Clustream_with_kmeans(schema, time_window=2000, k_option=5)
+    ),
+}
+counts = {
+    # Skip the first report, in which every cluster is new.
+    name: Counter(e.kind.name.lower() for report in run[1:] for e in report.external)
+    for name, (_, run) in runs.items()
+}
+pd.DataFrame(counts).T.fillna(0).astype(int)
 
 # %% [markdown]
-# ### Overlaps behind a transition
+# MONIC describes the clusters it is given, so the results depend on the clusterer.
+# K-means always finds `k_option` clusters. When the stream has more or fewer, it merges
+# or cuts real clusters, and MONIC reports that too.
 #
-# Every report carries the overlap matrix it was derived from: one row per cluster of
-# the previous timepoint, one column per cluster of the current one. A row is the
-# share of a cluster's instances found in each current cluster.
+# A clusterer that gives only micro-clusters is not a good fit for MONIC. They are small
+# parts of the real clusters and change even when the stream does not.
 #
-# These are the rows of the two clusters that were replaced.
-
-
-# %%
-def overlaps_of(timepoint: int, location: str) -> pd.Series:
-    source, target = clusterings[timepoint - 1], clusterings[timepoint]
-    row = [where(source, cluster_id) for cluster_id in source.clusters].index(location)
-    columns = [where(target, cluster_id) for cluster_id in target.clusters]
-    overlaps = pd.Series(reports[timepoint].overlap[row], index=columns)
-    return overlaps[overlaps > 0].round(2)
-
-
-print(overlaps_of(3, "(12, 0)").to_string())
-print()
-print(overlaps_of(7, "(-12, 0)").to_string())
-
-# %% [markdown]
-# ## The effect of the thresholds
-#
-# `tau` is how much of a cluster must land in one place for that place to be its
-# match. `tau_split` is how much must land in a place for it to count as a piece of
-# a split.
-#
-# The clusterings do not depend on the thresholds, so there is no need to run the
-# clusterer again. The ones collected above can be replayed through a new `MONIC`
-# with other thresholds.
-
-# %%
-from capymoa.cluster.monic import TransitionType
-
-EXTERNAL = [
-    TransitionType.SURVIVED,
-    TransitionType.ABSORBED,
-    TransitionType.SPLIT,
-    TransitionType.DISAPPEARED,
-    TransitionType.EMERGED,
-]
-
-
-def count_transitions(tau: float, tau_split: float) -> dict[str, float]:
-    """Count the external transitions between timepoints for the given thresholds."""
-    monic = MONIC(stream.get_schema(), tau=tau, tau_split=tau_split)
-    counts = dict.fromkeys(EXTERNAL, 0)
-    for clustering in clusterings:
-        report = monic.update(clustering)
-        if report.source_timepoint is None:
-            # The first clustering has nothing to compare with.
-            continue
-        for transition in report.external:
-            counts[transition.kind] += 1
-    return {"tau": tau, "tau_split": tau_split} | {
-        kind.name.lower(): count for kind, count in counts.items()
-    }
-
-
-pd.DataFrame(
-    [count_transitions(tau, 0.1) for tau in (0.5, 0.6, 0.7, 0.8, 0.9)]
-).set_index(["tau", "tau_split"])
-
-# %%
-pd.DataFrame(
-    [count_transitions(0.5, tau_split) for tau_split in (0.1, 0.2, 0.3, 0.31, 0.35)]
-).set_index(["tau", "tau_split"])
-
-# %% [markdown]
-# Both tables can be read off the overlaps above.
-#
-# - **Raising `tau`** turns survivals into splits. The lopsided replacement has a
-#   largest piece of 0.75, a match until `tau=0.7` and a split from `tau=0.8`. The
-#   three-way replacement has a largest piece of 0.39, so it is a split at every
-#   `tau` shown. Nothing disappears, because the instances of a replaced cluster all
-#   end up in some new cluster.
-# - **Raising `tau_split`** drops pieces from a split. The three-way pieces are 0.39,
-#   0.31 and 0.30. At `tau_split=0.31` the piece of 0.30 stops counting and is
-#   reported as emerged instead, but the other two still hold 0.70 of the old
-#   cluster, at least `tau`, so it is still a split. At `tau_split=0.35` only the
-#   piece of 0.39 is left, which is less than `tau`, so the cluster is reported as
-#   disappeared and all three pieces as emerged.
-#
-# A larger `tau` can never add a match, and a larger `tau_split` can never add a
-# split: that holds on any stream. Where the changes happen depends on the stream.
+# To find changes in the data, use a clusterer that finds the number of clusters itself,
+# such as DenStream.
