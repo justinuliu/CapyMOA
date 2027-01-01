@@ -17,6 +17,9 @@ from ._loda import Loda
 from ._online_isolation_forest import OnlineIsolationForest
 from ._robust_random_cut_forest import RobustRandomCutForest
 from ._rs_hash import RSHash
+from ._semi_supervised_adaptive_isolation_forest import (
+    SemiSupervisedAdaptiveIsolationForest,
+)
 from ._stream_rhf import StreamRHF
 from ._streaming_isolation_forest import StreamingIsolationForest
 
@@ -29,6 +32,7 @@ __all__ = [
     "OnlineIsolationForest",
     "RSHash",
     "RobustRandomCutForest",
+    "SemiSupervisedAdaptiveIsolationForest",
     "StreamRHF",
     "StreamingIsolationForest",
     "datasets",
