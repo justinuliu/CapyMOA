@@ -56,6 +56,7 @@ from capymoa.anomaly import (
     OnlineIsolationForest,
     RobustRandomCutForest,
     RSHash,
+    SemiSupervisedStreamingIsolationForest,
     StreamingIsolationForest,
     StreamRHF,
 )
@@ -176,6 +177,17 @@ def _make_autoencoder(**kwargs):
             0.78,
             None,
         ),
+        (
+            partial(
+                SemiSupervisedStreamingIsolationForest,
+                window_size=100,
+                n_trees=100,
+                budget=0.05,
+                random_seed=42,
+            ),
+            0.90,
+            None,
+        ),
     ],
     ids=[
         "HalfSpaceTrees",
@@ -188,6 +200,7 @@ def _make_autoencoder(**kwargs):
         "IForestASD",
         "Loda",
         "RSHash",
+        "SemiSupervisedStreamingIsolationForest",
     ],
 )
 def test_anomaly_detectors(
@@ -314,6 +327,11 @@ def _cases():
     def rshash(schema, seed):
         return RSHash(schema, m=5, s=WARMUP, w=2, p=1000, seed=seed)
 
+    def s3if(schema, seed):
+        return SemiSupervisedStreamingIsolationForest(
+            schema, window_size=WARMUP, n_trees=10, budget=0.05, random_seed=seed
+        )
+
     return [
         _Case("HalfSpaceTrees", hstrees, scope={"from_attribute"}),
         _Case("OnlineIsolationForest", oif),
@@ -332,6 +350,7 @@ def _cases():
         ),
         # Excluded from the fresh-process test only, see the module docstring.
         _Case("RSHash", rshash, scope={"fresh_process"}),
+        _Case("SemiSupervisedStreamingIsolationForest", s3if),
     ]
 
 
