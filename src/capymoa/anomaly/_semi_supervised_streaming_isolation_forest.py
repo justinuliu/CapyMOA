@@ -3,7 +3,6 @@ from __future__ import annotations
 import math
 import random
 from collections import deque
-from collections.abc import Sequence
 
 import numpy as np
 
@@ -26,12 +25,12 @@ def _average_path_length(n: int) -> float:
     return 2 * (math.log(n - 1) + 0.5772156649) - 2 * (n - 1) / n
 
 
-def _gini(left: tuple[int, int], right: tuple[int, int]) -> float:
-    """Gini impurity of a split. Each side is a count of normal and anomalous labels."""
+def _gini(left: tuple[float, float], right: tuple[float, float]) -> float:
+    """Gini impurity of a split. Each side is a weight of normal and anomalous labels."""
     n_left, n_right = sum(left), sum(right)
     total = n_left + n_right
 
-    def impurity(side: tuple[int, int], n: int) -> float:
+    def impurity(side: tuple[float, float], n: float) -> float:
         return 1 - ((side[0] / n) ** 2 + (side[1] / n) ** 2) if n else 0.0
 
     return (n_left / total) * impurity(left, n_left) + (n_right / total) * impurity(
@@ -52,7 +51,9 @@ class SemiSupervisedStreamingIsolationForest(AnomalyDetector):
         and one for anomalies.
     3.  Replaces the oldest tree with a tree built from the window. Each node draws
         some random splits and keeps the one that best separates the labelled
-        instances, by the Gini index.
+        instances, by the Gini index. Both classes have the same total weight, because
+        there are usually many more normal instances. This step needs labels of both
+        classes. Without them, each node draws one random split.
     4.  Updates the weight of each leaf in the forest from the labels that reach it.
         A leaf reached mostly by anomalies shortens the path, which gives a higher
         anomaly score. A leaf reached mostly by normal instances does the opposite.
@@ -73,7 +74,7 @@ class SemiSupervisedStreamingIsolationForest(AnomalyDetector):
     ... )
     >>> results = evaluate_anomaly(stream, learner)
     >>> print(f"AUC: {results['cumulative']['auc']:.2f}")
-    AUC: 0.94
+    AUC: 0.95
     """
 
     def __init__(
@@ -179,11 +180,8 @@ class SemiSupervisedStreamingIsolationForest(AnomalyDetector):
         self._query_labels(x)
         # The first window builds the whole forest, and each later one replaces a tree.
         trees = [self._oldest_tree] if self._is_built else range(self.n_trees)
-        n_labels = min(len(self._anomalous), len(self._normal))
         for tree in trees:
-            anomalous = self.rng.choices(list(self._anomalous), k=n_labels)
-            normal = self.rng.choices(list(self._normal), k=n_labels)
-            self._build_tree(tree, x, normal, anomalous)
+            self._build_tree(tree, x)
         if self._is_built:
             self._oldest_tree = (self._oldest_tree + 1) % self.n_trees
         self._is_built = True
@@ -269,14 +267,13 @@ class SemiSupervisedStreamingIsolationForest(AnomalyDetector):
         np.divide(normal - anomalous, total, out=balance, where=total > 0)
         self._weight = 1 + balance
 
-    def _build_tree(
-        self,
-        tree: int,
-        x: np.ndarray,
-        normal: Sequence[np.ndarray],
-        anomalous: Sequence[np.ndarray],
-    ) -> None:
-        """Build a tree from a window and the labelled instances that guide its splits."""
+    def _build_tree(self, tree: int, x: np.ndarray) -> None:
+        """Build a tree from a window. The labelled instances guide its splits."""
+        guided = self._normal and self._anomalous
+        normal, anomalous = (
+            np.array(buffer if guided else [], dtype=float).reshape(-1, x.shape[1])
+            for buffer in (self._normal, self._anomalous)
+        )
         first = tree * self._tree_size
         nodes = iter(range(first, first + self._tree_size))
 
@@ -301,13 +298,7 @@ class SemiSupervisedStreamingIsolationForest(AnomalyDetector):
             self._right[node] = grow(*(d[~left] for d, left in data), depth + 1)
             return node
 
-        shape = (-1, x.shape[1])
-        grow(
-            x,
-            np.array(normal, dtype=float).reshape(shape),
-            np.array(anomalous, dtype=float).reshape(shape),
-            depth=1,
-        )
+        grow(x, normal, anomalous, depth=1)
 
     def _choose_split(
         self, x: np.ndarray, normal: np.ndarray, anomalous: np.ndarray
@@ -338,8 +329,13 @@ class SemiSupervisedStreamingIsolationForest(AnomalyDetector):
             feature, threshold = split
             n = int(np.count_nonzero(normal[:, feature] < threshold))
             a = int(np.count_nonzero(anomalous[:, feature] < threshold))
-            return _gini((n, a), (len(normal) - n, len(anomalous) - a))
+            return _gini(
+                (n * n_weight, a * a_weight),
+                ((len(normal) - n) * n_weight, (len(anomalous) - a) * a_weight),
+            )
 
         if len(candidates) > 1:
+            # Each class has a total weight of 1 over its whole buffer.
+            n_weight, a_weight = 1 / len(self._normal), 1 / len(self._anomalous)
             return min(candidates, key=impurity)
         return candidates[0] if candidates else None

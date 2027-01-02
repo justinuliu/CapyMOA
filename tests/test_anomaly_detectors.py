@@ -185,7 +185,7 @@ def _make_autoencoder(**kwargs):
                 budget=0.05,
                 random_seed=42,
             ),
-            0.90,
+            0.96,
             None,
         ),
     ],
