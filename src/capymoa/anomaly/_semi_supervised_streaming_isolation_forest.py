@@ -57,8 +57,8 @@ class SemiSupervisedStreamingIsolationForest(AnomalyDetector):
         A leaf reached mostly by anomalies shortens the path, which gives a higher
         anomaly score. A leaf reached mostly by normal instances does the opposite.
 
-    The first window is different. It builds the whole forest without labels, in place
-    of steps 3 and 4.
+    The first window does the same steps, but builds every tree of the forest in step 3.
+    There are no scores yet, so the tournaments of step 1 pick instances at random.
 
     The class with index 1 is the anomaly class. :meth:`train` gets the label of each
     instance, but the detector only uses the labels it asks for. Instances without a
@@ -91,8 +91,8 @@ class SemiSupervisedStreamingIsolationForest(AnomalyDetector):
         """Construct a Semi-Supervised Streaming Isolation Forest anomaly detector.
 
         :param schema: Describes the stream's structure and types.
-        :param window_size: Number of instances in a window. Each window replaces one
-            tree.
+        :param window_size: Number of instances in a window. The first window builds the
+            forest, and each later one replaces one tree.
         :param n_trees: Number of trees in the forest.
         :param height: Maximum height of a tree. If ``None``, it is
             ``ceil(log2(window_size))``.
@@ -177,17 +177,17 @@ class SemiSupervisedStreamingIsolationForest(AnomalyDetector):
 
         x = np.array(self._window_x)
         self._query_labels(x)
-        if self._is_built:
-            n_labels = min(len(self._anomalous), len(self._normal))
+        # The first window builds the whole forest, and each later one replaces a tree.
+        trees = [self._oldest_tree] if self._is_built else range(self.n_trees)
+        n_labels = min(len(self._anomalous), len(self._normal))
+        for tree in trees:
             anomalous = self.rng.choices(list(self._anomalous), k=n_labels)
             normal = self.rng.choices(list(self._normal), k=n_labels)
-            self._build_tree(self._oldest_tree, x, normal, anomalous)
+            self._build_tree(tree, x, normal, anomalous)
+        if self._is_built:
             self._oldest_tree = (self._oldest_tree + 1) % self.n_trees
-            self._refresh_weights()
-        else:
-            for tree in range(self.n_trees):
-                self._build_tree(tree, x, [], [])
-            self._is_built = True
+        self._is_built = True
+        self._refresh_weights()
         self._window_x, self._window_y = [], []
 
     def score_instance(self, instance: Instance) -> float:

@@ -49,15 +49,26 @@ def _drop_label(instance):
     return Instance.from_array(instance.schema, instance.x)
 
 
-def test_labels_change_the_scores_only_after_the_second_window(schema):
-    scores = _run(_learner(schema))
-    flipped = _run(_learner(schema), _flip_label)
+def test_labels_of_the_first_window_build_the_forest(schema):
+    """The labels of a window change the scores from the next window on."""
+    # Use a large budget, so that the first window has labels of both classes.
+    scores = _run(_learner(schema, budget=0.5))
+    flipped = _run(_learner(schema, budget=0.5), _flip_label)
 
-    # The first window builds the forest without labels. The second window is the
-    # first to use them, so they first matter in the third.
+    second = slice(WINDOW, 2 * WINDOW)
     assert np.all(scores[:WINDOW] == 0.5)
-    assert np.array_equal(scores[: 2 * WINDOW], flipped[: 2 * WINDOW])
-    assert not np.array_equal(scores[2 * WINDOW :], flipped[2 * WINDOW :])
+    assert np.all(flipped[:WINDOW] == 0.5)
+    assert not np.array_equal(scores[second], flipped[second])
+
+
+def test_labels_of_one_class_do_not_change_the_scores(schema):
+    """The splits and the leaf weights need labels of both classes."""
+
+    def label_all(y_index):
+        return lambda i: LabeledInstance.from_array(i.schema, i.x, y_index)
+
+    normal = _run(_learner(schema), label_all(0))
+    assert np.array_equal(normal, _run(_learner(schema), label_all(1)))
 
 
 def test_zero_budget_ignores_the_labels(schema):
